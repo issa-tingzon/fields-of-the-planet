@@ -7,7 +7,7 @@
 <meta name="description" content="A 3 m PlanetScope companion to Fields of The World for high-resolution agricultural field-boundary delineation, evaluated with polygon-level metrics." />
 <meta property="og:title" content="Fields of the Planet" />
 <meta property="og:description" content="A 3 m PlanetScope companion to Fields of The World for high-resolution field-boundary delineation." />
-<meta property="og:image" content="assets/hero.png" />
+<meta property="og:image" content="assets/hero-og.jpg" />
 <meta property="og:type" content="website" />
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' fill='%23faf9f7'/%3E%3Cg fill='none' stroke='%23004747' stroke-width='1.6'%3E%3Cpath d='M2 9 L13 2 L22 8 L11 15 Z'/%3E%3Cpath d='M2 9 L11 15 L11 22'/%3E%3Cpath d='M13 2 L13 9 L22 8'/%3E%3C/g%3E%3C/svg%3E" />
 <link rel="stylesheet" href="assets/fonts/fonts.css" />
@@ -120,7 +120,7 @@
 
   <div class="wrap">
     <figure>
-      <img src="assets/hero.png" alt="Each row: a 10 m Sentinel-2 patch, the matched 3 m PlanetScope image, and the ground-truth FTW field boundaries." />
+      <img src="assets/hero.webp" alt="Each row: a 10 m Sentinel-2 patch, the matched 3 m PlanetScope image, and the ground-truth FTW field boundaries." />
       <figcaption><b>Fields of the Planet pairs each Fields of The World Sentinel-2 patch with a co-registered 3 m PlanetScope image and the original field-boundary labels.</b> Left to right: the FTW Sentinel-2 patch at 10 m, the matched PlanetScope surface-reflectance image at 3 m (4-band; RGB shown), and the ground-truth FTW vector polygons.</figcaption>
     </figure>
 
@@ -129,7 +129,7 @@
       <h2>A controlled test of resolution for field delineation</h2>
       <hr class="hr tight" />
       <p>Field-boundary maps support crop monitoring, irrigation planning, and yield estimation, but many smallholder parcels span only a few 10 m Sentinel-2 pixels. Roughly 510 million farms under 2 ha account for about 84% of the world's farms by count, and a 10 m grid resolves their boundaries worst.</p>
-      <p>Fields of the Planet (FTP) is a 3 m PlanetScope companion to Fields of The World (FTW). It keeps the same polygons, seasonal windows, and train/test splits, and pairs 133,168 patch-window targets across 24 countries with co-registered PlanetScope surface reflectance. This isolates the effect of spatial resolution, holding the labels and protocol fixed and changing only the imagery.</p>
+      <p>Fields of the Planet (FTP) is a 3 m PlanetScope companion to Fields of The World (FTW). It keeps the same polygons, seasonal windows, and train/test splits, and pairs 133,168 patch-window targets across 24 countries with co-registered PlanetScope surface reflectance. This isolates the effect of spatial resolution, holding the labels and evaluation setup fixed and changing only the imagery.</p>
       <p>We evaluate delineation as parcel recovery. Predictions are vectorized and scored as polygon objects, using panoptic quality (PQ), object F1 over the COCO IoU grid, and meter-scale matched-boundary error. Pixel overlap alone understates the benefit of higher resolution, so we do not rely on it.</p>
     </section>
 
@@ -139,7 +139,7 @@
       <hr class="hr tight" />
       <p>The limit appears in the labels themselves. Rasterizing FTW's own polygons onto a 10 m grid merges adjacent parcels: only 7.5% of sub-0.5 ha fields remain separable as distinct polygons at 10 m, versus 88.3% at 3 m. A model trained on 10 m targets cannot recover fields the grid has already merged.</p>
       <figure>
-        <img src="assets/qualitative.png" alt="Qualitative comparison showing PlanetScope resolving dense smallholder parcels that Sentinel-2 merges." />
+        <img src="assets/qualitative.webp" alt="Qualitative comparison showing PlanetScope resolving dense smallholder parcels that Sentinel-2 merges." />
         <figcaption><b>PlanetScope resolves dense smallholder parcels that Sentinel-2 merges.</b> Held-out examples show the 3 m image, the 10 m image, ground truth, and model outputs as mask / vectorized-polygon pairs.</figcaption>
       </figure>
     </section>
@@ -169,14 +169,14 @@
       </div>
       <p>Matched boundaries are also localized more than twice as accurately. A finer output grid alone (upsampled Sentinel-2) does not close the gap, because it cannot recover edges the input never resolved.</p>
       <figure>
-        <img src="assets/improvement.png" alt="Held-out patches with the largest FTW to FTP polygon-PQ improvement." />
+        <img src="assets/improvement.webp" alt="Held-out patches with the largest FTW to FTP polygon-PQ improvement." />
         <figcaption><b>Where 3 m helps most.</b> Held-out patches with the largest FTW→FTP polygon-PQ improvement. In dense smallholder scenes the Sentinel-2 model merges neighboring parcels or leaves gaps, while the PlanetScope model recovers more of the parcel structure.</figcaption>
       </figure>
     </section>
 
     <section>
       <p class="sec-kick">Dataset</p>
-      <h2>What ships in the release</h2>
+      <h2>Release contents</h2>
       <hr class="hr tight" />
       <dl class="facts">
         <dt>Coverage</dt><dd>66,584 patches · 133,168 image-window pairs · 24 countries / 25 labeled regions</dd>

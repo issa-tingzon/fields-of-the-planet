@@ -16,7 +16,7 @@
 **Fields of the Planet (FTP) pairs every Fields of The World (FTW) Sentinel-2 patch with a co-registered 3 m PlanetScope image, so models predict field boundaries at 3 m instead of 10 m.** Two seasonal windows per patch (planting and harvest) across 24 countries / 25 labeled regions.
 
 <p align="center">
-    <img src="app/assets/hero.png" width="800"/><br/>
+    <img src="app/assets/hero.webp" width="800"/><br/>
     <b>Figure 1.</b> Each row pairs a Fields of The World Sentinel-2 patch at 10 m with the co-registered PlanetScope image at 3 m and the ground-truth field-boundary polygons.
 </p>
 
@@ -109,7 +109,7 @@ Cooperative (`s3://us-west-2.opendata.source.coop/ftw/ftw-planet/`):
 - **Imagery:** PlanetScope `ortho_analytic_4b_sr`, 4 bands (B/G/R/NIR), ~3 m
     GSD, native UTM, `uint16` (reflectance = DN / 10000).
 - **Labels:** 3-class raster — 0 background, 1 field interior, 2 field boundary
-    (`uint8`). The original FTW vector polygons ship alongside as GeoParquet.
+    (`uint8`). The original FTW vector polygons are included alongside as GeoParquet.
 
 The release is one WebDataset tar per region (25 shards, ~94 GiB) plus a
 GeoParquet `index.parquet` (one row per patch). Each patch has five members:
