@@ -1,14 +1,11 @@
 import * as duckdb from "https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.28.0/+esm";
-import maplibregl from "https://cdn.jsdelivr.net/npm/maplibre-gl@5/+esm";
+import maplibregl from "https://cdn.jsdelivr.net/npm/maplibre-gl@4/+esm";
 import { fromArrayBuffer } from "https://cdn.jsdelivr.net/npm/geotiff@3/+esm";
 import proj4 from "https://cdn.jsdelivr.net/npm/proj4@2/+esm";
 
 const BASE = "https://data.source.coop/tge-labs/ftp/";
-const ZOOM_OUTLINE = 5; // below this: heatmap only. at/above: patch outlines visible.
-const ZOOM_DETAIL = 12; // at/above this: imagery auto-loads for every patch in view.
-const MAX_AUTO_TILES = 60;
-
 const statusEl = document.getElementById("ex-status");
+
 function setStatus(text) {
   statusEl.textContent = text;
   statusEl.style.display = text ? "block" : "none";
@@ -92,74 +89,38 @@ const map = new maplibregl.Map({
   container: "explore-map",
   center: [12, 38],
   zoom: 2.2,
-  projection: { type: "globe" },
   attributionControl: false,
 });
-map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), "bottom-right");
 map.addControl(new maplibregl.AttributionControl({ compact: true }));
 
 let conn = null;
 let duckdbInstance = null;
 let selectedCountry = null;
 
-// season/composite/polygon toggles are global and apply to every loaded tile
-const view = { season: "a", composite: "true", showPolygons: true };
-const tiles = new Map(); // patch_id -> { row, rasters:{a,b}, polyRings, removed, ready }
-
 map.on("load", async () => {
-  map.setProjection({ type: "globe" });
-  map.addSource("patch-points", { type: "geojson", data: emptyFC() });
-  map.addLayer({
-    id: "patches-heat",
-    type: "heatmap",
-    source: "patch-points",
-    maxzoom: ZOOM_OUTLINE + 1,
-    paint: {
-      "heatmap-weight": 1,
-      "heatmap-intensity": ["interpolate", ["linear"], ["zoom"], 0, 1, ZOOM_OUTLINE, 3],
-      "heatmap-radius": ["interpolate", ["linear"], ["zoom"], 0, 6, ZOOM_OUTLINE, 20],
-      "heatmap-opacity": ["interpolate", ["linear"], ["zoom"], ZOOM_OUTLINE - 1, 0.85, ZOOM_OUTLINE + 1, 0],
-      "heatmap-color": [
-        "interpolate", ["linear"], ["heatmap-density"],
-        0, "rgba(0,71,71,0)",
-        0.2, "rgba(0,71,71,0.35)",
-        0.5, "rgba(224,122,47,0.65)",
-        1, "rgba(199,70,51,0.95)",
-      ],
-    },
-  });
-
   map.addSource("patches", { type: "geojson", data: emptyFC() });
   map.addLayer({
     id: "patches-fill",
     type: "fill",
     source: "patches",
-    minzoom: ZOOM_OUTLINE - 1,
-    paint: { "fill-color": "#004747", "fill-opacity": ["interpolate", ["linear"], ["zoom"], ZOOM_OUTLINE - 1, 0.1, 9, 0.18, ZOOM_DETAIL, 0.02] },
+    paint: { "fill-color": "#004747", "fill-opacity": ["interpolate", ["linear"], ["zoom"], 3, 0.08, 9, 0.22] },
   });
   map.addLayer({
     id: "patches-line",
     type: "line",
     source: "patches",
-    minzoom: ZOOM_OUTLINE - 1,
     paint: { "line-color": "#004747", "line-width": 1, "line-opacity": 0.5 },
   });
-  map.on("click", "patches-fill", (e) => {
-    const row = e.features[0].properties;
-    setCaption(row);
-    const center = [(row.xmin + row.xmax) / 2, (row.ymin + row.ymax) / 2];
-    map.flyTo({ center, zoom: Math.max(map.getZoom(), ZOOM_DETAIL + 1) });
-  });
+  map.on("click", "patches-fill", (e) => selectPatch(e.features[0].properties));
   map.on("mouseenter", "patches-fill", () => (map.getCanvas().style.cursor = "pointer"));
   map.on("mouseleave", "patches-fill", () => (map.getCanvas().style.cursor = ""));
-  map.on("moveend", onMoveEnd);
+  map.on("moveend", refreshPatches);
 
   try {
     setStatus("loading dataset index…");
     ({ db: duckdbInstance, conn } = await initDuckDB());
     await buildCountrySelect();
-    await buildHeatmapPoints();
-    await onMoveEnd();
+    await refreshPatches();
     setStatus("");
   } catch (err) {
     console.error(err);
@@ -171,19 +132,13 @@ function emptyFC() {
   return { type: "FeatureCollection", features: [] };
 }
 
-async function buildHeatmapPoints() {
-  const rows = rowsOf(
-    await conn.query(`SELECT (bounds_4326[1] + bounds_4326[3]) / 2 AS lon, (bounds_4326[2] + bounds_4326[4]) / 2 AS lat FROM idx`),
-  );
-  const features = rows.map((r) => ({ type: "Feature", properties: {}, geometry: { type: "Point", coordinates: [r.lon, r.lat] } }));
-  map.getSource("patch-points").setData({ type: "FeatureCollection", features });
-}
-
-async function queryViewportRows() {
-  const b = map.getBounds();
-  const countryClause = selectedCountry ? `AND country = '${selectedCountry.replace(/'/g, "''")}'` : "";
-  return rowsOf(
-    await conn.query(`
+async function refreshPatches() {
+  if (!conn) return;
+  try {
+    const b = map.getBounds();
+    const countryClause = selectedCountry ? `AND country = '${selectedCountry.replace(/'/g, "''")}'` : "";
+    const rows = rowsOf(
+      await conn.query(`
       SELECT patch_id, country, crs,
         bounds_4326[1] AS xmin, bounds_4326[2] AS ymin, bounds_4326[3] AS xmax, bounds_4326[4] AS ymax,
         image_a_path, image_b_path,
@@ -195,181 +150,28 @@ async function queryViewportRows() {
         AND bounds_4326[4] >= ${b.getSouth()} AND bounds_4326[2] <= ${b.getNorth()}
         ${countryClause}
       LIMIT 6000`),
-  );
-}
-
-async function onMoveEnd() {
-  if (!conn) return;
-  try {
-    const rows = await queryViewportRows();
+    );
     const features = rows.map((r) => ({
       type: "Feature",
       properties: r,
       geometry: {
         type: "Polygon",
-        coordinates: [[[r.xmin, r.ymax], [r.xmax, r.ymax], [r.xmax, r.ymin], [r.xmin, r.ymin], [r.xmin, r.ymax]]],
+        coordinates: [
+          [
+            [r.xmin, r.ymax],
+            [r.xmax, r.ymax],
+            [r.xmax, r.ymin],
+            [r.xmin, r.ymin],
+            [r.xmin, r.ymax],
+          ],
+        ],
       },
     }));
     map.getSource("patches").setData({ type: "FeatureCollection", features });
-    await reconcileAutoTiles(rows);
   } catch (err) {
     console.error(err);
     setStatus(`error: ${err.message}`);
   }
-}
-
-// Add imagery for every patch newly in view, remove imagery for patches that scrolled out.
-async function reconcileAutoTiles(rows) {
-  if (map.getZoom() < ZOOM_DETAIL) {
-    for (const patchId of [...tiles.keys()]) unloadTile(patchId);
-    return;
-  }
-  const wanted = new Map(rows.slice(0, MAX_AUTO_TILES).map((r) => [r.patch_id, r]));
-  for (const patchId of [...tiles.keys()]) {
-    if (!wanted.has(patchId)) unloadTile(patchId);
-  }
-  const loads = [];
-  for (const [patchId, row] of wanted) {
-    if (!tiles.has(patchId)) loads.push(loadTile(patchId, row));
-  }
-  await Promise.all(loads);
-}
-
-function unloadTile(patchId) {
-  const tile = tiles.get(patchId);
-  if (!tile) return;
-  tile.removed = true;
-  const layerId = `tile-layer-${patchId}`;
-  const sourceId = `tile-src-${patchId}`;
-  if (map.getLayer(layerId)) map.removeLayer(layerId);
-  if (map.getSource(sourceId)) map.removeSource(sourceId);
-  tiles.delete(patchId);
-}
-
-async function loadTile(patchId, row) {
-  const tile = { row, rasters: {}, polyRings: null, removed: false };
-  tiles.set(patchId, tile);
-  try {
-    await renderTile(tile);
-  } catch (err) {
-    console.error(`tile ${patchId} failed:`, err);
-    tiles.delete(patchId);
-  }
-}
-
-async function decodeWindow(row, which) {
-  const path = which === "a" ? row.image_a_path : row.image_b_path;
-  const buf = await (await fetch(BASE + path)).arrayBuffer();
-  const tiff = await fromArrayBuffer(buf);
-  const image = await tiff.getImage();
-  const rasters = await image.readRasters();
-  const bbox = image.getBoundingBox(); // native CRS [xmin, ymin, xmax, ymax]
-  return { bands: rasters, width: rasters.width, height: rasters.height, bbox };
-}
-
-function makeStretch(...bands) {
-  const samples = [];
-  for (const band of bands) {
-    for (let i = 0; i < band.length; i += 5) samples.push(band[i]);
-  }
-  samples.sort((a, b) => a - b);
-  const pick = (p) => samples[Math.floor(p * (samples.length - 1))];
-  const lo = pick(0.02);
-  const hi = Math.max(pick(0.98), lo + 1);
-  return (v) => Math.max(0, Math.min(255, ((v - lo) / (hi - lo)) * 255));
-}
-
-function drawComposite(raster, composite) {
-  const { bands, width, height } = raster;
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext("2d");
-  const imgData = ctx.createImageData(width, height);
-  const [B, G, R, NIR] = bands;
-  const [c0, c1, c2] = composite === "false" ? [NIR, R, G] : [R, G, B];
-  const stretch = makeStretch(c0, c1, c2);
-  for (let i = 0; i < c0.length; i++) {
-    imgData.data[i * 4] = stretch(c0[i]);
-    imgData.data[i * 4 + 1] = stretch(c1[i]);
-    imgData.data[i * 4 + 2] = stretch(c2[i]);
-    imgData.data[i * 4 + 3] = 255;
-  }
-  ctx.putImageData(imgData, 0, 0);
-  return { canvas, ctx };
-}
-
-function drawPolygons(ctx, rings, bbox, width, height) {
-  const [xmin, ymin, xmax, ymax] = bbox;
-  const sx = width / (xmax - xmin);
-  const sy = height / (ymax - ymin);
-  ctx.strokeStyle = "rgba(224, 122, 47, 0.95)";
-  ctx.lineWidth = Math.max(1, width / 250);
-  for (const ring of rings) {
-    ctx.beginPath();
-    ring.forEach(([x, y], i) => {
-      const px = (x - xmin) * sx;
-      const py = height - (y - ymin) * sy;
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    });
-    ctx.stroke();
-  }
-}
-
-async function fetchPolygonRings(row) {
-  const url = `${BASE}${row.country}/polygons/${row.patch_id}.parquet`;
-  const res = await fetch(url);
-  if (!res.ok) return [];
-  const buf = new Uint8Array(await res.arrayBuffer());
-  const name = `poly_${row.country}_${row.patch_id}.parquet`;
-  await duckdbInstance.registerFileBuffer(name, buf);
-  const result = await conn.query(`SELECT geometry FROM read_parquet('${name}')`);
-  const geoms = result.toArray().map((r) => r.toJSON().geometry);
-  let rings = [];
-  for (const g of geoms) rings = rings.concat(parseWKBPolygons(g));
-  return rings;
-}
-
-async function renderTile(tile) {
-  if (tile.removed) return;
-  if (!tile.rasters[view.season]) {
-    tile.rasters[view.season] = await decodeWindow(tile.row, view.season);
-  }
-  if (tile.removed) return;
-  const raster = tile.rasters[view.season];
-  const { canvas, ctx } = drawComposite(raster, view.composite);
-
-  if (view.showPolygons) {
-    if (tile.polyRings === null) tile.polyRings = await fetchPolygonRings(tile.row);
-    if (tile.removed) return;
-    drawPolygons(ctx, tile.polyRings, raster.bbox, raster.width, raster.height);
-  }
-
-  const corners = reprojectCorners(raster.bbox, tile.row.crs);
-  const url = canvas.toDataURL("image/png");
-  if (tile.removed) return;
-  const patchId = tile.row.patch_id;
-  const sourceId = `tile-src-${patchId}`;
-  const layerId = `tile-layer-${patchId}`;
-  if (map.getSource(sourceId)) {
-    map.getSource(sourceId).updateImage({ url, coordinates: corners });
-  } else {
-    map.addSource(sourceId, { type: "image", url, coordinates: corners });
-    map.addLayer({ id: layerId, type: "raster", source: sourceId, paint: { "raster-opacity": 1 } });
-  }
-}
-
-function setCaption(row) {
-  const seasonLabel = view.season === "a" ? "planting" : "harvest";
-  const date = view.season === "a" ? row.date_a : row.date_b;
-  const cloud = view.season === "a" ? row.cloud_a : row.cloud_b;
-  document.getElementById("ex-caption").textContent =
-    `${row.country.replace(/_/g, " ")} / ${row.patch_id} — ${seasonLabel} window (${date}, ${cloud}% cloud)`;
-}
-
-async function rerenderAllTiles() {
-  await Promise.all([...tiles.values()].map((tile) => renderTile(tile)));
 }
 
 async function buildCountrySelect() {
@@ -396,30 +198,153 @@ async function buildCountrySelect() {
   });
 }
 
+// ---------- Patch detail: fetch, decode, composite, overlay ----------
+const state = {
+  row: null,
+  rasters: { a: null, b: null }, // decoded {bands, width, height, bbox}
+  polyRings: null, // cached parsed polygon rings for current patch (UTM coords)
+  season: "a", // 'a' = planting, 'b' = harvest
+  composite: "true", // 'true' | 'false'
+  showPolygons: true,
+};
+
+async function selectPatch(row) {
+  state.row = row;
+  state.rasters = { a: null, b: null };
+  state.polyRings = null;
+  document.getElementById("ex-caption").textContent = `${row.country.replace(/_/g, " ")} / ${row.patch_id}`;
+  await renderCurrent();
+}
+
+async function decodeWindow(row, which) {
+  const path = which === "a" ? row.image_a_path : row.image_b_path;
+  const buf = await (await fetch(BASE + path)).arrayBuffer();
+  const tiff = await fromArrayBuffer(buf);
+  const image = await tiff.getImage();
+  const rasters = await image.readRasters();
+  const bbox = image.getBoundingBox(); // native CRS [xmin, ymin, xmax, ymax]
+  return { bands: rasters, width: rasters.width, height: rasters.height, bbox };
+}
+
+function makeStretch(...bands) {
+  const samples = [];
+  for (const band of bands) {
+    for (let i = 0; i < band.length; i += 5) samples.push(band[i]);
+  }
+  samples.sort((a, b) => a - b);
+  const pick = (p) => samples[Math.floor(p * (samples.length - 1))];
+  const lo = pick(0.02);
+  const hi = Math.max(pick(0.98), lo + 1);
+  return (v) => Math.max(0, Math.min(255, ((v - lo) / (hi - lo)) * 255));
+}
+
+function drawComposite(canvas, raster, composite) {
+  const { bands, width, height } = raster;
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  const imgData = ctx.createImageData(width, height);
+  const [B, G, R, NIR] = bands;
+  const [c0, c1, c2] = composite === "false" ? [NIR, R, G] : [R, G, B];
+  const stretch = makeStretch(c0, c1, c2);
+  for (let i = 0; i < c0.length; i++) {
+    imgData.data[i * 4] = stretch(c0[i]);
+    imgData.data[i * 4 + 1] = stretch(c1[i]);
+    imgData.data[i * 4 + 2] = stretch(c2[i]);
+    imgData.data[i * 4 + 3] = 255;
+  }
+  ctx.putImageData(imgData, 0, 0);
+  return ctx;
+}
+
+function drawPolygons(ctx, rings, bbox, width, height) {
+  const [xmin, ymin, xmax, ymax] = bbox;
+  const sx = width / (xmax - xmin);
+  const sy = height / (ymax - ymin);
+  ctx.strokeStyle = "rgba(224, 122, 47, 0.95)";
+  ctx.lineWidth = Math.max(1, width / 250);
+  for (const ring of rings) {
+    ctx.beginPath();
+    ring.forEach(([x, y], i) => {
+      const px = (x - xmin) * sx;
+      const py = height - (y - ymin) * sy;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    });
+    ctx.stroke();
+  }
+}
+
+async function renderCurrent() {
+  const row = state.row;
+  if (!row) return;
+  setStatus("decoding image…");
+  if (!state.rasters[state.season]) {
+    state.rasters[state.season] = await decodeWindow(row, state.season);
+  }
+  const raster = state.rasters[state.season];
+  const canvas = document.getElementById("ex-canvas");
+  const ctx = drawComposite(canvas, raster, state.composite);
+
+  if (state.showPolygons) {
+    if (state.polyRings === null) {
+      setStatus("loading polygons…");
+      state.polyRings = await fetchPolygonRings(row);
+    }
+    drawPolygons(ctx, state.polyRings, raster.bbox, raster.width, raster.height);
+  }
+
+  const corners = reprojectCorners(raster.bbox, row.crs);
+  const url = canvas.toDataURL("image/png");
+  if (map.getSource("overlay")) {
+    map.getSource("overlay").updateImage({ url, coordinates: corners });
+  } else {
+    map.addSource("overlay", { type: "image", url, coordinates: corners });
+    map.addLayer({ id: "overlay-layer", type: "raster", source: "overlay", paint: { "raster-opacity": 1 } });
+  }
+  const center = [(row.xmin + row.xmax) / 2, (row.ymin + row.ymax) / 2];
+  map.flyTo({ center, zoom: Math.max(map.getZoom(), 13) });
+
+  const seasonLabel = state.season === "a" ? "planting" : "harvest";
+  const date = state.season === "a" ? row.date_a : row.date_b;
+  const cloud = state.season === "a" ? row.cloud_a : row.cloud_b;
+  document.getElementById("ex-caption").textContent =
+    `${row.country.replace(/_/g, " ")} / ${row.patch_id} — ${seasonLabel} window (${date}, ${cloud}% cloud)`;
+  setStatus("");
+}
+
+async function fetchPolygonRings(row) {
+  const url = `${BASE}${row.country}/polygons/${row.patch_id}.parquet`;
+  const res = await fetch(url);
+  if (!res.ok) return [];
+  const buf = new Uint8Array(await res.arrayBuffer());
+  const name = `poly_${row.country}_${row.patch_id}.parquet`;
+  await duckdbInstance.registerFileBuffer(name, buf);
+  const result = await conn.query(`SELECT geometry FROM read_parquet('${name}')`);
+  const geoms = result.toArray().map((r) => r.toJSON().geometry);
+  let rings = [];
+  for (const g of geoms) rings = rings.concat(parseWKBPolygons(g));
+  return rings;
+}
+
 // ---------- Toolbar wiring ----------
 document.querySelectorAll("#ex-season .ex-btn").forEach((btn) =>
-  btn.addEventListener("click", async () => {
+  btn.addEventListener("click", () => {
     document.querySelectorAll("#ex-season .ex-btn").forEach((b) => b.classList.remove("is-active"));
     btn.classList.add("is-active");
-    view.season = btn.dataset.value;
-    setStatus("decoding…");
-    await rerenderAllTiles();
-    setStatus("");
+    state.season = btn.dataset.value;
+    if (state.row) renderCurrent();
   }),
 );
 document.querySelectorAll("#ex-composite .ex-btn").forEach((btn) =>
-  btn.addEventListener("click", async () => {
+  btn.addEventListener("click", () => {
     document.querySelectorAll("#ex-composite .ex-btn").forEach((b) => b.classList.remove("is-active"));
     btn.classList.add("is-active");
-    view.composite = btn.dataset.value;
-    setStatus("compositing…");
-    await rerenderAllTiles();
-    setStatus("");
+    state.composite = btn.dataset.value;
+    if (state.row) renderCurrent();
   }),
 );
-document.getElementById("ex-polygons").addEventListener("change", async (e) => {
-  view.showPolygons = e.target.checked;
-  setStatus("redrawing…");
-  await rerenderAllTiles();
-  setStatus("");
+document.getElementById("ex-polygons").addEventListener("change", (e) => {
+  state.showPolygons = e.target.checked;
+  if (state.row) renderCurrent();
 });
