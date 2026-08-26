@@ -11,7 +11,6 @@
 <meta property="og:type" content="website" />
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' fill='%23faf9f7'/%3E%3Cg fill='none' stroke='%23004747' stroke-width='1.6'%3E%3Cpath d='M2 9 L13 2 L22 8 L11 15 Z'/%3E%3Cpath d='M2 9 L11 15 L11 22'/%3E%3Cpath d='M13 2 L13 9 L22 8'/%3E%3C/g%3E%3C/svg%3E" />
 <link rel="stylesheet" href="assets/fonts/fonts.css" />
-<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4/dist/maplibre-gl.css" />
 <style>
   :root {
     --paper: #faf9f7;
@@ -99,33 +98,6 @@
   footer { border-top: 1px solid var(--rule); margin-top: 30px; padding: 22px 0 60px; }
   footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; }
   footer .note { font-family: var(--mono); font-size: 11.5px; color: var(--muted); line-height: 1.7; }
-
-  /* ---- explore widget ---- */
-  .ex-toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 4px 0 12px; font-family: var(--mono); }
-  .ex-select {
-    font-family: var(--mono); font-size: 12px; color: var(--text); background: #fff;
-    border: 1px solid var(--rule); padding: 6px 8px;
-  }
-  .ex-group { display: flex; }
-  .ex-btn {
-    font-family: var(--mono); font-size: 11.5px; letter-spacing: 0.02em; color: var(--muted);
-    background: #fff; border: 1px solid var(--rule); padding: 6px 11px; cursor: pointer; margin-left: -1px;
-  }
-  .ex-group .ex-btn:first-child { margin-left: 0; }
-  .ex-btn.is-active { background: var(--accent); border-color: var(--accent); color: #fff; }
-  .ex-check { display: flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 11.5px; color: var(--muted); }
-  .ex-map-wrap { position: relative; height: 520px; border: 1px solid var(--line); background: #fff; }
-  #explore-map { position: absolute; inset: 0; }
-  .ex-status {
-    position: absolute; top: 10px; left: 10px; z-index: 5; display: none;
-    font-family: var(--mono); font-size: 11px; color: var(--muted);
-    background: rgba(250, 249, 247, 0.92); border: 1px solid var(--line); padding: 4px 9px;
-  }
-  .ex-caption { font-family: var(--mono); font-size: 13px; color: var(--muted); margin: 10px 0 0; }
-  @media (max-width: 620px) {
-    .ex-map-wrap { height: 420px; }
-    .ex-toolbar { gap: 8px; }
-  }
 </style>
 </head>
 <body>
@@ -217,31 +189,6 @@
     </section>
 
     <section>
-      <p class="sec-kick">Explore</p>
-      <h2>Browse the dataset on a map</h2>
-      <hr class="hr tight" />
-      <p>Pan and zoom to any of the 25 regions, then click a highlighted patch to inspect it in place. Planting-season imagery loads by default &mdash; toggle to the harvest window, switch to a false-color (NIR) composite, or hide the field-boundary overlay.</p>
-      <div class="ex-toolbar">
-        <select id="ex-country" class="ex-select"><option value="">All countries</option></select>
-        <div class="ex-group" id="ex-season">
-          <button class="ex-btn is-active" data-value="a">Planting</button>
-          <button class="ex-btn" data-value="b">Harvest</button>
-        </div>
-        <div class="ex-group" id="ex-composite">
-          <button class="ex-btn is-active" data-value="true">True color</button>
-          <button class="ex-btn" data-value="false">False color (NIR)</button>
-        </div>
-        <label class="ex-check"><input type="checkbox" id="ex-polygons" checked /> field boundaries</label>
-      </div>
-      <div class="ex-map-wrap">
-        <div id="explore-map"></div>
-        <div id="ex-status" class="ex-status"></div>
-      </div>
-      <p class="ex-caption" id="ex-caption">Click a highlighted patch to inspect it.</p>
-      <canvas id="ex-canvas" style="display:none"></canvas>
-    </section>
-
-    <section>
       <p class="sec-kick">Citation</p>
       <h2>BibTeX</h2>
       <hr class="hr tight" />
@@ -277,6 +224,5 @@
     } catch (_) { /* clipboard unavailable */ }
   });
 </script>
-<script type="module" src="assets/explore.js"></script>
 </body>
 </html>
