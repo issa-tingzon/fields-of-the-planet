@@ -11,7 +11,7 @@
 <meta property="og:type" content="website" />
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' fill='%23faf9f7'/%3E%3Cg fill='none' stroke='%23004747' stroke-width='1.6'%3E%3Cpath d='M2 9 L13 2 L22 8 L11 15 Z'/%3E%3Cpath d='M2 9 L11 15 L11 22'/%3E%3Cpath d='M13 2 L13 9 L22 8'/%3E%3C/g%3E%3C/svg%3E" />
 <link rel="stylesheet" href="assets/fonts/fonts.css" />
-<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4/dist/maplibre-gl.css" />
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.css" />
 <style>
   :root {
     --paper: #faf9f7;
@@ -153,6 +153,30 @@
     </figure>
 
     <section>
+      <p class="sec-kick">Explore</p>
+      <h2>Browse the dataset on a map</h2>
+      <hr class="hr tight" />
+      <p>Drag the globe to any of the 25 regions &mdash; patch density shows as a heatmap until you zoom in, where imagery loads automatically for every patch in view. Planting-season, true-color loads by default; toggle to the harvest window, a false-color (NIR) composite, or hide the field-boundary overlay. Click a patch for its acquisition date and cloud cover.</p>
+      <div class="ex-toolbar">
+        <select id="ex-country" class="ex-select"><option value="">All countries</option></select>
+        <div class="ex-group" id="ex-season">
+          <button class="ex-btn is-active" data-value="a">Planting</button>
+          <button class="ex-btn" data-value="b">Harvest</button>
+        </div>
+        <div class="ex-group" id="ex-composite">
+          <button class="ex-btn is-active" data-value="true">True color</button>
+          <button class="ex-btn" data-value="false">False color (NIR)</button>
+        </div>
+        <label class="ex-check"><input type="checkbox" id="ex-polygons" checked /> field boundaries</label>
+      </div>
+      <div class="ex-map-wrap">
+        <div id="explore-map"></div>
+        <div id="ex-status" class="ex-status"></div>
+      </div>
+      <p class="ex-caption" id="ex-caption">Zoom in to load imagery automatically, or click a patch for details.</p>
+    </section>
+
+    <section>
       <p class="sec-kick">Abstract</p>
       <h2>A controlled test of resolution for field delineation</h2>
       <hr class="hr tight" />
@@ -214,31 +238,6 @@
         <dt>Format</dt><dd>One WebDataset tar per region (25 shards, ~94 GiB) and a GeoParquet index</dd>
         <dt>License</dt><dd>CC-BY-NC 4.0 (inherits Planet's non-commercial terms); labels carry their per-region FTW licenses</dd>
       </dl>
-    </section>
-
-    <section>
-      <p class="sec-kick">Explore</p>
-      <h2>Browse the dataset on a map</h2>
-      <hr class="hr tight" />
-      <p>Pan and zoom to any of the 25 regions, then click a highlighted patch to inspect it in place. Planting-season imagery loads by default &mdash; toggle to the harvest window, switch to a false-color (NIR) composite, or hide the field-boundary overlay.</p>
-      <div class="ex-toolbar">
-        <select id="ex-country" class="ex-select"><option value="">All countries</option></select>
-        <div class="ex-group" id="ex-season">
-          <button class="ex-btn is-active" data-value="a">Planting</button>
-          <button class="ex-btn" data-value="b">Harvest</button>
-        </div>
-        <div class="ex-group" id="ex-composite">
-          <button class="ex-btn is-active" data-value="true">True color</button>
-          <button class="ex-btn" data-value="false">False color (NIR)</button>
-        </div>
-        <label class="ex-check"><input type="checkbox" id="ex-polygons" checked /> field boundaries</label>
-      </div>
-      <div class="ex-map-wrap">
-        <div id="explore-map"></div>
-        <div id="ex-status" class="ex-status"></div>
-      </div>
-      <p class="ex-caption" id="ex-caption">Click a highlighted patch to inspect it.</p>
-      <canvas id="ex-canvas" style="display:none"></canvas>
     </section>
 
     <section>
