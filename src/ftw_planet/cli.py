@@ -126,7 +126,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--ckpt", required=True)
     p.add_argument("--split", choices=SPLITS, default="dense10")
-    p.add_argument("--backend", choices=["planet", "s2"], default="planet")
+    p.add_argument("--backend", choices=["planet", "s2", "fusion"], default="planet")
     p.add_argument("--train", help="config to train first, then evaluate the resulting checkpoint")
     p.add_argument("--no-ws", action="store_true")
     p.add_argument("--no-tta", action="store_true")

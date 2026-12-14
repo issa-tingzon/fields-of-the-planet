@@ -15,10 +15,12 @@ from lightning import LightningDataModule
 from torch import Tensor
 from torch.utils.data import DataLoader
 
-from ftw_planet.datasets import PLANET_SR_SCALE, FTWPlanet
+from ftw_planet.datasets import PLANET_SR_SCALE, PLANET_CHANNELS, FTWPlanet, FTWPlanetFusion
 
+S2_CHANNELS = 8
 S2_SCALE = 3000.0
 PAD_IGNORE_INDEX = 3  # mask pad value; matches trainer ignore_index=3
+
 
 
 def ftw_s2_dataset(
@@ -90,6 +92,27 @@ def make_crop_transform(size: int, train: bool) -> Callable[[dict], dict]:
 
     return transform
 
+def make_crop_transform_fusion(size: int, train: bool) -> Callable[[dict], dict]:
+    """Crop image and mask together: random crop for train, center crop
+    otherwise. Mask pads with ignore_index so loss/metrics skip it."""
+
+    def transform(sample: dict) -> dict:
+        ps_img = pad_to(sample["ps_image"], size, value=0.0)
+        s2_img = pad_to(sample["s2_image"], size, value=0.0)
+        msk = pad_to(sample["mask"], size, value=PAD_IGNORE_INDEX)
+        h, w = ps_img.shape[-2], ps_img.shape[-1]
+        if train:
+            top = torch.randint(0, h - size + 1, (1,)).item()
+            left = torch.randint(0, w - size + 1, (1,)).item()
+        else:
+            top, left = (h - size) // 2, (w - size) // 2
+        sample["ps_image"] = ps_img[..., top : top + size, left : left + size]
+        sample["s2_image"] = s2_img[..., top : top + size, left : left + size]
+        sample["mask"] = msk[..., top : top + size, left : left + size]
+        return sample
+
+    return transform
+
 
 class FTWPlanetDataModule(LightningDataModule):
     """LightningDataModule for the PlanetScope ftw-planet dataset."""
@@ -135,8 +158,8 @@ class FTWPlanetDataModule(LightningDataModule):
         **_: Any,
     ) -> None:
         super().__init__()
-        if dataset_backend not in ("planet", "s2"):
-            raise ValueError(f"dataset_backend must be 'planet' or 's2', got {dataset_backend!r}")
+        if dataset_backend not in ("planet", "s2", "fusion"):
+            raise ValueError(f"dataset_backend must be 'planet' or 's2' or 'fusion', got {dataset_backend!r}")
         self.root = root
         self.batch_size = batch_size
         self.num_workers = num_workers
@@ -177,13 +200,20 @@ class FTWPlanetDataModule(LightningDataModule):
 
         # 8 channels = window B (4) + window A (4). Divisor depends on source:
         # /10000 for PlanetScope SR, /3000 for Sentinel-2.
-        scale = PLANET_SR_SCALE if dataset_backend == "planet" else S2_SCALE
-        self.mean = torch.zeros(8)
-        self.std = torch.full((8,), scale)
-        self.train_aug = self._build_train_aug(scale)
-        self.aug = K.AugmentationSequential(K.Normalize(self.mean, self.std), data_keys=None)
+        #scale = PLANET_SR_SCALE if dataset_backend == "planet" else S2_SCALE
+        #self.mean = torch.zeros(8)
+        #self.std = torch.full((8,), scale)
 
-    def _build_train_aug(self, scale: float) -> K.AugmentationSequential:
+        scale = None
+        if self.dataset_backend != "fusion":
+            scale = PLANET_SR_SCALE if dataset_backend == "planet" else S2_SCALE
+            self.mean = torch.zeros(8)
+            self.std = torch.full((8,), scale)
+            self.aug = K.AugmentationSequential(K.Normalize(self.mean, self.std), data_keys=None)
+        
+        self.train_aug = self._build_train_aug(scale)
+
+    def _build_train_aug(self, scale) -> K.AugmentationSequential:
         # preprocess_aug: normalize with a random divisor in [0.5x, 1.5x] of
         # scale instead of a fixed one, simulating atmospheric-correction drift.
         def random_divisor_normalize(x: Tensor) -> Tensor:
@@ -206,8 +236,6 @@ class FTWPlanetDataModule(LightningDataModule):
             )
             return x.clamp(min=1e-6) ** gammas
 
-        # Per-band affine y = a*x + b, a generalization of gamma for
-        # inter-satellite radiometric offsets.
         aff_a_lo, aff_a_hi = self.per_band_affine_a_range
         aff_b_lo, aff_b_hi = self.per_band_affine_b_range
         aff_p = self.per_band_affine_p
@@ -217,20 +245,23 @@ class FTWPlanetDataModule(LightningDataModule):
                 return x
             b, c = x.shape[0], x.shape[1]
             a = torch.empty(b, c, 1, 1, device=x.device, dtype=x.dtype).uniform_(aff_a_lo, aff_a_hi)
-            off = torch.empty(b, c, 1, 1, device=x.device, dtype=x.dtype).uniform_(
-                aff_b_lo, aff_b_hi
-            )
+            off = torch.empty(b, c, 1, 1, device=x.device, dtype=x.dtype).uniform_(aff_b_lo, aff_b_hi)
             return a * x + off
 
-        augs: list[Any] = [
-            kornia.contrib.Lambda(random_divisor_normalize)
-            if self.preprocess_aug
-            else K.Normalize(self.mean, self.std),
+        augs = []
+        if self.dataset_backend != "fusion":
+            augs = [
+                kornia.contrib.Lambda(random_divisor_normalize)
+                if self.preprocess_aug
+                else K.Normalize(self.mean, self.std)
+            ]
+
+        augs.extend([
             K.RandomRotation(p=0.5, degrees=90),
             K.RandomHorizontalFlip(p=0.5),
             K.RandomVerticalFlip(p=0.5),
             K.RandomSharpness(p=0.5),
-        ]
+        ])
         if self.small_angle_rotation_aug:
             augs.append(
                 K.RandomAffine(
@@ -249,6 +280,7 @@ class FTWPlanetDataModule(LightningDataModule):
                     kernel_size=(3, 3), sigma=self.gaussian_blur_sigma, p=self.gaussian_blur_p
                 )
             )
+
         if self.gaussian_noise_aug:
             augs.append(
                 K.RandomGaussianNoise(
@@ -261,11 +293,13 @@ class FTWPlanetDataModule(LightningDataModule):
                     (self.crop_size, self.crop_size), scale=(0.3, 0.9), ratio=(0.75, 1.33), p=0.5
                 )
             )
+
         return K.AugmentationSequential(*augs, data_keys=None)
 
+
     def _dataset(self, countries: list[str], split: str, train: bool) -> Any:
-        transforms = make_crop_transform(self.crop_size, train=train)
         if self.dataset_backend == "s2":
+            transforms = make_crop_transform(self.crop_size, train=train)
             return ftw_s2_dataset(
                 root=self.root,
                 countries=countries,
@@ -274,17 +308,42 @@ class FTWPlanetDataModule(LightningDataModule):
                 load_boundaries=self.load_boundaries,
                 swap_order=self.swap_order if train else False,
             )
-        return FTWPlanet(
-            root=self.root,
-            countries=countries,
-            split=split,
-            transforms=transforms,
-            load_boundaries=self.load_boundaries,
-            usable_only=self.usable_only,
-            swap_order=self.swap_order if train else False,
-        )
+        elif self.dataset_backend == "planet":
+            transforms = make_crop_transform(self.crop_size, train=train)
+            return FTWPlanet(
+                root=self.root,
+                countries=countries,
+                split=split,
+                transforms=transforms,
+                load_boundaries=self.load_boundaries,
+                usable_only=self.usable_only,
+                swap_order=self.swap_order if train else False,
+            )
+        elif self.dataset_backend == "fusion":
+            transforms = make_crop_transform_fusion(self.crop_size, train=train)
+            planet = FTWPlanet(
+                root=self.root,
+                countries=countries,
+                split=split,
+                transforms=None,
+                load_boundaries=self.load_boundaries,
+                usable_only=self.usable_only,
+                swap_order=self.swap_order if train else False,
+            )
+            s2 = ftw_s2_dataset(
+                root=self.root + "/ftw/",
+                countries=countries,
+                split=split,
+                transforms=None,
+                load_boundaries=self.load_boundaries,
+                swap_order=self.swap_order if train else False,
+            )
+            fusion = FTWPlanetFusion(planet, s2, transforms=transforms) 
+            return fusion
 
     def setup(self, stage: str) -> None:
+        if stage == "norm":
+            self.train_dataset_raw = self._dataset(self.train_countries, "train", train=False)
         if stage == "fit":
             self.train_dataset = self._dataset(self.train_countries, "train", train=True)
             print(f"[ftw-{self.dataset_backend}] train samples: {len(self.train_dataset)}")
@@ -307,14 +366,14 @@ class FTWPlanetDataModule(LightningDataModule):
             kw["prefetch_factor"] = 4  # keep the GPU from waiting on rasterio
         return DataLoader(ds, **kw)
 
-    def train_dataloader(self) -> DataLoader:
-        return self._loader(self.train_dataset, shuffle=True)
+    def train_dataloader(self, shuffle=True) -> DataLoader:
+        return self._loader(self.train_dataset, shuffle=shuffle)
 
-    def val_dataloader(self) -> DataLoader:
-        return self._loader(self.val_dataset, shuffle=False)
+    def val_dataloader(self, shuffle=False) -> DataLoader:
+        return self._loader(self.val_dataset, shuffle=shuffle)
 
-    def test_dataloader(self) -> DataLoader:
-        return self._loader(self.test_dataset, shuffle=False)
+    def test_dataloader(self, shuffle=False) -> DataLoader:
+        return self._loader(self.test_dataset, shuffle=shuffle)
 
     def _dilate_boundary(self, mask: Tensor, iters: int) -> Tensor:
         """Dilate the boundary class (2) by ``iters`` pixels via max-pooling."""
@@ -332,10 +391,16 @@ class FTWPlanetDataModule(LightningDataModule):
         if self.single_window_dropout_p <= 0 or torch.rand(1).item() > self.single_window_dropout_p:
             return image
         image = image.clone()
-        if torch.rand(1).item() < 0.5:
-            image[:, 0:4] = 0.0
+        if self.dataset_backend == "fusion":
+            if torch.rand(1).item() < 0.5:
+                image[:, [0,1,2,3,8,9,10,11]] = 0
+            else:
+                image[:, [4,5,6,7,12,13,14,15]] = 0
         else:
-            image[:, 4:8] = 0.0
+            if torch.rand(1).item() < 0.5:
+                image[:, 0:4] = 0.0
+            else:
+                image[:, 4:8] = 0.0
         return image
 
     def _random_boundary_jitter(self, mask: Tensor) -> Tensor:
@@ -349,7 +414,11 @@ class FTWPlanetDataModule(LightningDataModule):
         training = self.trainer is not None and self.trainer.training
         # kornia treats non-tensor keys awkwardly; pop metadata before augs.
         country = batch.pop("country", None)
-        batch = (self.train_aug if training else self.aug)(batch)
+        #batch = (self.train_aug if training else self.aug)(batch)
+        if training:
+            batch = self.train_aug(batch)
+        elif self.dataset_backend != "fusion":
+            batch = self.aug(batch)
         if country is not None:
             batch["country"] = country
         if training:

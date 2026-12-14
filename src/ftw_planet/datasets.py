@@ -9,6 +9,7 @@ import os
 from collections.abc import Callable, Sequence
 from typing import Any
 
+from tqdm import tqdm
 import geopandas as gpd
 import numpy as np
 import pandas as pd
@@ -16,8 +17,17 @@ import rasterio
 import torch
 from torchgeo.datasets import NonGeoDataset
 
-PLANET_SR_SCALE = 10000.0  # PlanetScope SR DN -> reflectance
+from torch.utils.data import Dataset
+from pathlib import Path
+from typing import Any
 
+import torch
+import torch.nn.functional as F
+
+PLANET_CHANNELS = 8
+PLANET_SR_SCALE = 10000.0  # PlanetScope SR DN -> reflectance
+S2_SCALE = 3000.0
+    
 
 class FTWPlanet(NonGeoDataset):
     """PlanetScope variant of the FTW dataset."""
@@ -69,6 +79,16 @@ class FTWPlanet(NonGeoDataset):
             frames.append(idx.merge(chips, on=["country", "patch_id"], how="inner"))
         merged = pd.concat(frames, ignore_index=True) if frames else idx.iloc[0:0]
 
+        records = merged.to_dict(orient="records")
+
+        for r in records:
+            for path in ["image_a_path", "image_b_path", "label_path"]:
+                components = r[path].split("/")
+                window_name = components.pop(-2)
+                window_name = window_name[:-1] if window_name.endswith("labels") else window_name
+                components[-1] = f"{components[-1].split('.')[0]}.{window_name}.tif"
+                r[path] = "/".join(components)
+
         self.records: list[dict[str, str]] = [
             {
                 "country": r["country"],
@@ -77,7 +97,7 @@ class FTWPlanet(NonGeoDataset):
                 "window_b": os.path.join(planet_root, r["image_b_path"]),
                 "label": os.path.join(planet_root, r["label_path"]),
             }
-            for r in merged.to_dict(orient="records")
+            for r in records
         ]
         if not self.records:
             raise RuntimeError(f"no samples for split={split} countries={countries}")
@@ -114,4 +134,76 @@ class FTWPlanet(NonGeoDataset):
         }
         if self.transforms is not None:
             sample = self.transforms(sample)
+        return sample
+
+
+class FTWPlanetFusion(Dataset):
+    """Fusion of existing PlanetScope and FTW S2 datasets."""
+
+    def __init__(
+        self,
+        planet: FTWPlanet,
+        s2: Any,
+        transforms=None
+    ):
+        self.planet = planet
+        self.s2 = s2
+        self.transforms = transforms
+        self.split = self.planet.split
+
+        self.s2_index = {
+            self._s2_key(filename): s2_key
+            for s2_key, filename in enumerate(s2.filenames)
+        }
+
+        self.pairs = []
+        for i, record in enumerate(planet.records):
+            key = (record["country"], record["patch_id"])
+            if key in self.s2_index:
+                self.pairs.append((i, self.s2_index[key]))
+
+        #self.pairs = self.pairs[: 500]  # Limit to 10000 pairs for testing; remove this line for full dataset
+
+    def __len__(self):
+        return len(self.pairs)
+
+    def _s2_key(self, filename: dict) -> tuple[str, str]:
+        """Return (country, patch_id) for an FTW S2 sample."""
+        path = Path(filename["window_a"])
+        parts = path.parts
+
+        # Expected layout: .../ftw/<country>/s2_images/window_b/<id>.tif
+        ftw_idx = parts.index("ftw")
+        country = parts[ftw_idx + 1]
+        patch_id = path.stem
+        return country, patch_id
+
+    def __getitem__(self, index, stats: bool = False):
+        planet_idx, s2_idx = self.pairs[index]
+        
+        ps = self.planet[planet_idx]
+        s2 = self.s2[s2_idx]
+
+        ps_image = ps["image"].float() / PLANET_SR_SCALE
+        s2_image = s2["image"].float() / S2_SCALE
+        s2_image = torch.flip(s2_image, dims=[-2])
+
+        s2_image = F.interpolate(
+            s2_image.unsqueeze(0),
+            size=ps["mask"].shape,
+            mode="bilinear",
+            align_corners=True,
+        ).squeeze(0)
+
+        #image = torch.cat([ps_image, s2_image], dim=0)
+        sample = {
+            "ps_image": ps_image,
+            "s2_image": s2_image,
+            "mask": ps["mask"],
+            "country": ps["country"]
+        }
+        
+        if self.transforms is not None:
+            sample = self.transforms(sample)
+
         return sample
