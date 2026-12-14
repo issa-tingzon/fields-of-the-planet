@@ -8,7 +8,7 @@ trainer:
   logger:
     class_path: lightning.pytorch.loggers.WandbLogger
     init_args:
-      entity: isaaccorley
+      entity: issatingzon
       project: ftw-planet
       name: prue-efnet7-crop512-v3-augmax-b7-full
       save_dir: logs/prue/ftw_planet-unet-efnet7-crop512-v3-augmax-b7-full
@@ -39,8 +39,8 @@ model:
 data:
   class_path: ftw_planet.datamodules.FTWPlanetDataModule
   init_args:
-    batch_size: 8
-    num_workers: 20
+    batch_size: 32
+    num_workers: 0
     crop_size: 512
     load_boundaries: true
     usable_only: true

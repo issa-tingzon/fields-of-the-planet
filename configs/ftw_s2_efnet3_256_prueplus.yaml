@@ -8,7 +8,7 @@ trainer:
   logger:
     class_path: lightning.pytorch.loggers.WandbLogger
     init_args:
-      entity: isaaccorley
+      entity: issatingzon
       project: ftw-s2
       name: s2-prue-efnet3-crop256-v3-augmax-full
       save_dir: logs/prue/ftw_s2-unet-efnet3-crop256-s2-v3-augmax-full
