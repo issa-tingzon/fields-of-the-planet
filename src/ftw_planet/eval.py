@@ -21,7 +21,14 @@ from ftw_planet.datasets import PLANET_SR_SCALE, FTWPlanet
 from ftw_planet.inference import load_task, pad_to_min, predict, predict_tta, watershed_instances
 
 S2_SCALE = 3000.0
-GSD_M = {"planet": 3.0, "s2": 10.0}  # ground-sample distance in meters
+GSD_M = {
+    "planet": 3.0,
+    "s2": 10.0,
+    "fusion": 3.0,
+    "sen2sr": 3.0,
+    "sen2srlite": 3.0,
+    "ldsrs2": 3.0,
+}  # ground-sample distance in meters
 AP_IOU_THRESHOLDS = np.round(np.arange(0.5, 0.96, 0.05), 2).tolist()
 
 CSV_COLUMNS = (
@@ -61,10 +68,16 @@ def _make_dataset(country: str, root: str, split: str, backend: str) -> tuple[An
             temporal_options="stacked",
         )
         return ds, S2_SCALE
-    ds = FTWPlanet(
-        root=root, countries=[country], split=split, transforms=None, load_boundaries=True
-    )
-    return ds, PLANET_SR_SCALE
+    elif backend in ("planet", "sen2sr", "sen2srlite", "ldsrs2"):
+        ds = FTWPlanet(
+            root=root,
+            countries=[country],
+            split=split,
+            transforms=None,
+            load_boundaries=True,
+            sr_root=None if backend == "planet" else backend,
+        )
+        return ds, PLANET_SR_SCALE
 
 
 def _extract_shapes(mask: np.ndarray) -> list[shapely.geometry.base.BaseGeometry]:

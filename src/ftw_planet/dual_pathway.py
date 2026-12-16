@@ -26,8 +26,9 @@ LR_CHECKPOINT = None
 
 # Keep experiment outputs together for automatic resumption.
 TRAIN_MODE = "dual"  # "dual" or "hr_only"
+PREDICTOR_TYPE = "unet"
 OUTPUT_DIR = Path(
-    "outputs/dual_pathway" if TRAIN_MODE == "dual" else "outputs/single_pathway"
+    f"outputs/dual_pathway_{PREDICTOR_TYPE}" if TRAIN_MODE == "dual" else f"outputs/single_pathway_{PREDICTOR_TYPE}"
 )
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -59,7 +60,6 @@ LR_IN_CHANNELS = 8
 NUM_CLASSES = 3
 LR_ENCODER_WEIGHTS = "imagenet"
 OBJECT_METRIC_INTERVAL = 10
-PREDICTOR_TYPE = "unet"
 SEG_IGNORE_INDEX = 3
 SEG_CLASS_WEIGHTS = (0.05, 0.20, 0.75)
 
@@ -183,7 +183,6 @@ def augment_batch(
         rotation = torch.randint(0, 4, ()).item()
 
         for key, x in sample.items():
-
             if hflip:
                 x = TF.hflip(x)
             if vflip:
@@ -208,19 +207,16 @@ def augment_batch(
         # Brightness augmentation
         if torch.rand(()).item() < p_brightness:
             factor = torch.empty(1).uniform_(*brightness_range).item()
-
             sample["s2_image"] = sample["s2_image"] * factor
 
         if torch.rand(()).item() < p_brightness:
             factor = torch.empty(1).uniform_(*brightness_range).item()
-
             sample["ps_image"] = sample["ps_image"] * factor
 
         if torch.rand(()).item() < p_resize:
             scale = torch.empty(1).uniform_(*scale_range).item()
 
             for key, x in sample.items():
-
                 h, w = x.shape[-2:]
                 original_shape = x.shape
                 original_dtype = x.dtype
@@ -247,7 +243,6 @@ def augment_batch(
                 pad_w = max(0, w - new_w)
 
                 if pad_h or pad_w:
-
                     x = TF.pad(
                         x,
                         [
@@ -627,19 +622,19 @@ class DualPathwayModel(nn.Module):
             Tuple of normalized HR feature tensors and LR segmentation logits.
         """
         # Extract the shared pyramid once for both branches.
-        features = self.lr_model.encoder(lr_image)
+        lr_features = self.lr_model.encoder(lr_image)
         lr_logits = (
-            self.lr_model.segmentation_head(self.lr_model.decoder(features))
+            self.lr_model.segmentation_head(self.lr_model.decoder(lr_features))
             if self.train_mode == "dual"
             else None
         )
 
         # Do not detach: both branches train the shared encoder.
         if self.predictor_type == "projection":
-            predicted = [p(f) for p, f in zip(self.predictor, features[1:])]
+            hr_features = [p(f) for p, f in zip(self.predictor, lr_features[1:])]
         else:
-            predicted = self.predictor(features[1:])
-        return predicted, lr_logits
+            hr_features = self.predictor(lr_features[1:])
+        return hr_features, lr_logits
 
 
 def build_student(
@@ -1053,8 +1048,6 @@ def run_epoch(
 
 
 # Inference and visualization
-
-
 @torch.no_grad()
 def predict(student, teacher, normalizer, lr_image, target_size=None, alpha=0.5):
     """Predict both masks and their probability ensemble from LR imagery.
@@ -1151,8 +1144,6 @@ def load_trained(checkpoint_path=RESUME_CHECKPOINT, device=DEVICE):
 
 
 # Training setup and checkpointing
-
-
 def load_normalizer(teacher, train_loader, checkpoint=None):
     """Restore fixed HR statistics or calculate them on training data.
 
@@ -1658,9 +1649,7 @@ def visualize_comparison(
                 prediction[image_index].cpu(),
                 is_mask=True,
             )
-
             error_map = make_error_map(pred, gt)
-
             ax = axes[image_index, col_index]
 
             ax.imshow(
@@ -1805,7 +1794,6 @@ def plot_history(
     }
 
     fig, axes = plt.subplots(2, 2, figsize=(14, 8))
-
     for ax, (metric, title) in zip(axes.flat, metrics.items()):
         for branch, label in branches.items():
             (line,) = ax.plot(
@@ -1880,7 +1868,6 @@ def plot_history(
                 f"{v:>12.4f}" if np.isfinite(v) else f"{'--':>12}" for v in values
             )
         )
-
     return history
 
 

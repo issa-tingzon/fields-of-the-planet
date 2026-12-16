@@ -37,7 +37,7 @@ from ftw_planet.datasets import PLANET_SR_SCALE, FTWPlanet, FTWPlanetFusion
 CSV_COLUMNS = (*ftp_columns[:2], "pathway", *ftp_columns[2:6],
                "pixel_level_f1", *ftp_columns[6:])
 
-def _make_dataset(country: str, root: str, split: str, backend: str, s2_root: str) -> tuple[Any, float]:
+def _make_dataset(country: str, root: str, split: str, backend: str, s2_root: str=None) -> tuple[Any, float]:
     if backend == "fusion":
         from ftw_tools.training.datasets import FTW
 
@@ -199,6 +199,13 @@ def evaluate_country(
 
 
 class _PairedPlanet(torch.utils.data.Dataset):
+    """Retrieve original PlanetScope samples from the paired fusion dataset.
+
+    Ensures that the HR teacher is evaluated on exactly the same geographic
+    samples as the LR baseline and dual-pathway student, while preserving
+    the original PlanetScope imagery and masks without applying fusion
+    preprocessing.
+    """
     def __init__(self, fusion):
         self.fusion = fusion
 
@@ -275,7 +282,7 @@ def evaluate_checkpoint(
 ):
     """Shared FTP metrics and aggregation; paired HR labels by default."""
     from ftw_planet.evaluation import DENSE_LABEL_COUNTRIES, macro_average
-
+    s2_root = str(s2_root or Path(root) / "ftw"),
     countries = (
         list(DENSE_LABEL_COUNTRIES)
         if countries is None

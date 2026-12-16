@@ -158,8 +158,8 @@ class FTWPlanetDataModule(LightningDataModule):
         **_: Any,
     ) -> None:
         super().__init__()
-        if dataset_backend not in ("planet", "s2", "fusion"):
-            raise ValueError(f"dataset_backend must be 'planet' or 's2' or 'fusion', got {dataset_backend!r}")
+        if dataset_backend not in ("planet", "s2", "fusion", "sen2sr", "sen2srlite", "ldsrs2"):
+            raise ValueError(f"dataset_backend must be 'planet' or 's2' or 'fusion' or 'sen2sr' or 'sen2srlite' or 'ldsr2', got {dataset_backend!r}")
         self.root = root
         self.batch_size = batch_size
         self.num_workers = num_workers
@@ -206,7 +206,10 @@ class FTWPlanetDataModule(LightningDataModule):
 
         scale = None
         if self.dataset_backend != "fusion":
-            scale = PLANET_SR_SCALE if dataset_backend == "planet" else S2_SCALE
+            if self.dataset_backend in ["planet", "sen2sr", "sen2srlite", "ldsrs2"]:
+                scale = PLANET_SR_SCALE
+            elif self.dataset_backend == "s2":
+                scale = S2_SCALE
             self.mean = torch.zeros(8)
             self.std = torch.full((8,), scale)
             self.aug = K.AugmentationSequential(K.Normalize(self.mean, self.std), data_keys=None)
@@ -298,7 +301,19 @@ class FTWPlanetDataModule(LightningDataModule):
 
 
     def _dataset(self, countries: list[str], split: str, train: bool) -> Any:
-        if self.dataset_backend == "s2":
+        if "sr" in self.dataset_backend:
+            transforms = make_crop_transform(self.crop_size, train=train)
+            return FTWPlanet(
+                root=self.root,
+                countries=countries,
+                split=split,
+                transforms=transforms,
+                load_boundaries=self.load_boundaries,
+                usable_only=self.usable_only,
+                swap_order=self.swap_order if train else False,
+                sr_root=self.dataset_backend
+            )
+        elif self.dataset_backend == "s2":
             transforms = make_crop_transform(self.crop_size, train=train)
             return ftw_s2_dataset(
                 root=self.root,
