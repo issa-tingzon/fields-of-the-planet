@@ -1,5 +1,6 @@
 from torchvision import transforms
 import yaml
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -12,6 +13,7 @@ from tqdm.auto import tqdm
 import segmentation_models_pytorch as smp
 from segmentation_models_pytorch.decoders.unet.decoder import UnetDecoder
 from ftw_planet.datamodules import FTWPlanetDataModule
+from ftw_planet.eval import EvaluationAccumulator
 
 import torch
 from torchvision.transforms import functional as TF
@@ -26,9 +28,10 @@ LR_CHECKPOINT = None
 
 # Keep experiment outputs together for automatic resumption.
 TRAIN_MODE = "dual"  # "dual" or "hr_only"
+VERSION = "v3"  # Fresh run for the unmasked MSE comparison.
 PREDICTOR_TYPE = "unet"
 OUTPUT_DIR = Path(
-    f"outputs/dual_pathway_{PREDICTOR_TYPE}" if TRAIN_MODE == "dual" else f"outputs/single_pathway_{PREDICTOR_TYPE}"
+    f"outputs/{TRAIN_MODE}_pathway_{PREDICTOR_TYPE}_{VERSION}" 
 )
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -45,23 +48,39 @@ NUM_RES_BLOCKS = 2
 
 # Training
 EPOCHS = 100
+BATCH_SIZE = 8  # Physical batch size (training and validation).
+ACCUMULATION_STEPS = 4  # Effective batch size = BATCH_SIZE * ACCUMULATION_STEPS.
 LEARNING_RATE = 1e-3
 WEIGHT_DECAY = 0.01
 
-# Set to True to use mixed precision on CUDA
+# Prefer BF16; use FP32 when BF16 is unavailable (never silently use FP16).
 USE_AMP = True
 
-# Balance feature reconstruction and the two segmentation objectives.
+# Three-term objective: feature MSE + LR segmentation + HR segmentation.
 FEATURE_LOSS_WEIGHT = 0.05
+LR_SEG_LOSS_WEIGHT = 1.0
+HR_SEG_LOSS_WEIGHT = 1.0
+
+# Epochs 1–5: feature reconstruction only.
+# Epochs 6 onward: all three loss weights remain fixed.
+FEATURE_WARMUP_EPOCHS = 0
+SEG_RAMPUP_EPOCHS = 0
+
 # Configure the LR student independently of the frozen HR teacher.
 INIT_FROM_LR_CHECKPOINT = LR_CHECKPOINT is not None
 LR_BACKBONE = "efficientnet-b7"
 LR_IN_CHANNELS = 8
 NUM_CLASSES = 3
 LR_ENCODER_WEIGHTS = "imagenet"
-OBJECT_METRIC_INTERVAL = 10
 SEG_IGNORE_INDEX = 3
 SEG_CLASS_WEIGHTS = (0.05, 0.20, 0.75)
+
+# Weights & Biases (set WANDB_MODE=offline or disabled as needed).
+USE_WANDB = True
+WANDB_PROJECT = os.getenv("WANDB_PROJECT", "ftw-planet-dual-pathways")
+WANDB_ENTITY = os.getenv("WANDB_ENTITY") or None
+WANDB_MODE = os.getenv("WANDB_MODE", "online")
+WANDB_RUN_NAME = os.getenv("WANDB_NAME", OUTPUT_DIR.name)
 
 torch.manual_seed(SEED)
 np.random.seed(SEED)
@@ -145,6 +164,7 @@ def load_data(config_path=CONFIG_PATH, root=DATA_ROOT):
         **data_cfg["init_args"],
         **data_cfg.get("dict_kwargs", {}),
         "root": root,
+        "batch_size": BATCH_SIZE,
     }
 
     datamodule = FTWPlanetDataModule(**kwargs)
@@ -443,7 +463,7 @@ class FeatureNormalizer:
 
 # Multiscale feature prediction
 class MultiscaleUNet(nn.Module):
-    """Multiscale conditioned U-Net using the SMP U-Net decoder.
+    """Multiscale U-Net using the SMP U-Net decoder.
 
     LR features enter at their native scales in both pathways. Each
     decoder scale predicts the corresponding normalized HR features.
@@ -788,25 +808,46 @@ def segmentation_loss(logits, mask):
 
 
 def feature_loss(predictions, targets):
-    """Compare normalized HR features using mean squared error.
+    """Compute unmasked MSE at each normalized HR feature level and average.
 
     Args:
         predictions: Predicted normalized HR feature pyramid.
         targets: Matching normalized teacher feature pyramid.
 
     Returns:
-        Tuple of mean feature loss and individual level losses.
+        Mean feature loss and individual level losses.
     """
-    # Weight each pyramid level equally.
+    if not predictions or len(predictions) != len(targets):
+        raise ValueError("Predicted and target feature pyramids must have matching levels")
+
     levels = []
     for pred, target in zip(predictions, targets):
-        pred, target = pred.float(), target.float()
-        mse = F.mse_loss(pred, target)
-        levels.append(mse)
+        if pred.shape != target.shape:
+            raise ValueError("Predicted and target feature shapes must match")
+        levels.append(F.mse_loss(pred.float(), target.float()))
     return torch.stack(levels).mean(), levels
 
 
-def compute_losses(student, teacher, normalizer, batch, device=DEVICE):
+def amp_enabled(device):
+    """Enable CUDA BF16 autocast only when the hardware supports it."""
+    return USE_AMP and device.type == "cuda" and torch.cuda.is_bf16_supported()
+
+
+def joint_loss_weights(epoch, train_mode):
+    """Keep feature supervision fixed and linearly introduce task supervision."""
+    epoch = 1 if epoch is None else epoch
+    seg_weight = min(
+        1.0,
+        max(0.0, (epoch - FEATURE_WARMUP_EPOCHS) / max(1, SEG_RAMPUP_EPOCHS)),
+    )
+    return {
+        "feature": FEATURE_LOSS_WEIGHT,
+        "lr_seg": LR_SEG_LOSS_WEIGHT * seg_weight if train_mode == "dual" else 0.0,
+        "hr_seg": HR_SEG_LOSS_WEIGHT * seg_weight,
+    }
+
+
+def compute_losses(student, teacher, normalizer, batch, device=DEVICE, *, weights=None):
     """Calculate the three training objectives and segmentation outputs.
 
     Args:
@@ -815,6 +856,8 @@ def compute_losses(student, teacher, normalizer, batch, device=DEVICE):
         normalizer: Fitted HR feature normalizer.
         batch: Paired LR and HR images and segmentation masks.
         device: Device for model computations.
+        weights: Optional scheduled weights; disable HR decoding gradients
+            during feature-only warm-up while retaining segmentation metrics.
 
     Returns:
         Tuple of named losses, per-level losses, LR logits, HR logits, and class labels.
@@ -833,111 +876,23 @@ def compute_losses(student, teacher, normalizer, batch, device=DEVICE):
     feat, levels = feature_loss(predicted, targets)
 
     # Frozen decoder parameters still permit gradients to predicted features.
-    hr_logits = decode_hr_features(
-        normalizer.denormalize([p.float() for p in predicted]), teacher
+    # During feature-only warm-up, decode only for monitoring.
+    optimize_hr = torch.is_grad_enabled() and (
+        weights is None or weights["hr_seg"] > 0
     )
+    with torch.set_grad_enabled(optimize_hr):
+        hr_logits = decode_hr_features(
+            normalizer.denormalize([p.float() for p in predicted]), teacher
+        )
+        hr_logits = resize_logits(hr_logits, mask.shape[-2:])
+        hr_seg = segmentation_loss(hr_logits, mask)
+
     # Compare both predictions on the ground truth grid.
-    hr_logits = resize_logits(hr_logits, mask.shape[-2:])
-    losses = {"feature": feat, "hr_seg": segmentation_loss(hr_logits, mask)}
+    losses = {"feature": feat, "hr_seg": hr_seg}
     if lr_logits is not None:
         lr_logits = resize_logits(lr_logits, mask.shape[-2:])
         losses["lr_seg"] = segmentation_loss(lr_logits, mask)
     return losses, levels, lr_logits, hr_logits, mask
-
-
-@torch.no_grad()
-def update_confusion(matrix, prediction, mask):
-    """Accumulate a confusion matrix in place, excluding ignored labels.
-
-    Args:
-        matrix: Running confusion matrix with true classes as rows.
-        prediction: Predicted class indices.
-        mask: Ground truth class indices.
-    """
-    n = matrix.shape[0]
-    valid = (mask != SEG_IGNORE_INDEX) & (mask >= 0) & (mask < n)
-    indices = n * mask[valid] + prediction[valid]
-    matrix += torch.bincount(indices, minlength=n * n).reshape(n, n)
-
-
-def object_counts(prediction, mask, probabilities):
-    """Raster field-instance matching at IoU > 0.5 (PRUE-style)."""
-    from scipy.ndimage import label
-
-    counts = np.zeros(3, dtype=np.int64)
-    for pred, truth, confidence in zip(
-        prediction.cpu().numpy(), mask.cpu().numpy(), probabilities.cpu().numpy()
-    ):
-        valid = truth != SEG_IGNORE_INDEX
-        p, npred = label((pred == 1) & valid)
-        t, ntrue = label((truth == 1) & valid)
-        # PRUE uses mean field-interior softmax confidence per object.
-        areas = np.bincount(p.ravel(), minlength=npred + 1)
-        confidence_sums = np.bincount(
-            p.ravel(), weights=confidence.ravel(), minlength=npred + 1
-        )
-        keep = confidence_sums / np.maximum(areas, 1) >= 0.5
-        keep[0] = False
-        p = np.where(keep[p], p, 0)
-        npred_kept = int(keep.sum())
-        pa = np.bincount(p.ravel(), minlength=npred + 1)
-        ta = np.bincount(t.ravel(), minlength=ntrue + 1)
-        overlap = (p > 0) & (t > 0)
-        pairs, intersections = np.unique(
-            p[overlap].astype(np.int64) * (ntrue + 1) + t[overlap],
-            return_counts=True,
-        )
-        pi, ti = pairs // (ntrue + 1), pairs % (ntrue + 1)
-        iou = intersections / (pa[pi] + ta[ti] - intersections)
-        tp = int((iou > 0.5).sum())
-        counts += (tp, npred_kept - tp, ntrue - tp)
-    return counts
-
-
-def object_scores(counts):
-    tp, fp, fn = map(int, counts)
-    return {
-        "object_precision": tp / max(tp + fp, 1),
-        "object_recall": tp / max(tp + fn, 1),
-        "object_f1": 2 * tp / max(2 * tp + fp + fn, 1),
-    }
-
-
-def scores(matrix):
-    """Calculate macro and per-class IoU and F1 from epoch counts.
-
-    Args:
-        matrix: Accumulated confusion matrix.
-
-    Returns:
-        Dictionary of macro and per-class metrics.
-    """
-    m = matrix.float()
-    tp = m.diag()
-    union = m.sum(0) + m.sum(1) - tp
-    valid = union > 0
-    if SEG_IGNORE_INDEX < len(valid):
-        valid[SEG_IGNORE_INDEX] = False
-
-    iou = tp / union.clamp_min(1)
-    f1 = 2 * tp / (union + tp).clamp_min(1)
-    iou[~valid] = float("nan")
-    f1[~valid] = float("nan")
-
-    # PRUE pixel metrics: field interior (class 1) versus all other classes.
-    field_tp = m[1, 1].item()
-    field_fp = m[:, 1].sum().item() - field_tp
-    field_fn = m[1, :].sum().item() - field_tp
-    return {
-        "pixel_iou": field_tp / max(field_tp + field_fp + field_fn, 1),
-        "pixel_precision": field_tp / max(field_tp + field_fp, 1),
-        "pixel_recall": field_tp / max(field_tp + field_fn, 1),
-        "pixel_f1": 2 * field_tp / max(2 * field_tp + field_fp + field_fn, 1),
-        "miou": iou[valid].mean().item(),
-        "f1": f1[valid].mean().item(),
-        "iou_per_class": iou.tolist(),
-        "f1_per_class": f1.tolist(),
-    }
 
 
 # Training and validation
@@ -950,6 +905,7 @@ def run_epoch(
     scaler=None,
     device=DEVICE,
     epoch=None,
+    accumulation_steps=ACCUMULATION_STEPS,
 ):
     """Run one training or validation epoch.
 
@@ -962,64 +918,94 @@ def run_epoch(
         scaler: Gradient scaler used during training.
         device: Device for model computations.
         epoch: Current epoch number, used for progress logging.
+        accumulation_steps: Number of micro-batches per optimizer update.
 
     Returns:
         Dictionary of average losses, per-level losses and branch metrics.
     """
     # An optimizer is supplied only during training.
     training = optimizer is not None
+    if not isinstance(accumulation_steps, int) or accumulation_steps < 1:
+        raise ValueError("accumulation_steps must be a positive integer")
+    accumulated_samples = 0
+    if training:
+        optimizer.zero_grad(set_to_none=True)
     student.train(training)
     teacher.eval()
-    amp = USE_AMP and device.type == "cuda"
+    amp = amp_enabled(device)
+    weights = joint_loss_weights(epoch, student.train_mode)
     sums, level_sums, count = {}, None, 0
-    matrices = None
-    evaluate_objects = (
-        not training and epoch is not None and epoch % OBJECT_METRIC_INTERVAL == 0
-    )
+    # Run connected-component object scoring on every validation epoch.
+    evaluate_objects = not training
     branches = ("lr", "hr", "ensemble") if student.train_mode == "dual" else ("hr",)
-    objects = {k: np.zeros(3, dtype=np.int64) for k in branches}
+    metrics = {
+        branch: EvaluationAccumulator(
+            device, objects=evaluate_objects, watershed=False,
+            polygons=False, per_class=True,
+        )
+        for branch in branches
+    }
     phase = "Train" if training else "Validation"
     desc = f"Epoch {epoch}/{EPOCHS} | {phase}" if epoch is not None else phase
     pbar = tqdm(loader, desc=desc, dynamic_ncols=True, leave=False)
     for batch_idx, batch in enumerate(pbar):
         if training:
             batch = augment_batch(batch)
-            optimizer.zero_grad(set_to_none=True)
         # Disable gradient tracking for validation.
         with torch.set_grad_enabled(training):
-            with torch.autocast(device_type=device.type, enabled=amp):
+            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp):
                 losses, levels, lr_logits, hr_logits, mask = compute_losses(
-                    student, teacher, normalizer, batch, device
+                    student, teacher, normalizer, batch, device, weights=weights
                 )
 
+            # Keep the checkpoint monitor fixed across epochs, as in the flow model.
             total = (
-                FEATURE_LOSS_WEIGHT * losses["feature"]
-                + losses["hr_seg"]
-                + losses.get("lr_seg", 0.0)
+                FEATURE_LOSS_WEIGHT * losses["feature"].detach()
+                + HR_SEG_LOSS_WEIGHT * losses["hr_seg"].detach()
+                + LR_SEG_LOSS_WEIGHT * losses.get(
+                    "lr_seg", losses["feature"].new_zeros(())
+                ).detach()
             )
+            # Excluding zero-weight losses prevents their gradient propagation.
+            objective = sum(
+                weights[key] * value for key, value in losses.items()
+                if weights[key] > 0
+            )
+            phase_label = f"{phase} epoch {epoch}, batch {batch_idx}"
+            loss_names = [*losses, "objective", "total"]
+            loss_values = torch.stack([value.detach() for value in losses.values()]
+                                      + [objective.detach(), total])
+            finite = torch.isfinite(loss_values)
+            if not finite.all().item():
+                bad = [name for name, ok in zip(loss_names, finite.cpu().tolist()) if not ok]
+                raise FloatingPointError(f"{phase_label}: non-finite {bad}")
             if training:
-                # Backpropagate the combined loss.
-                scaler.scale(total).backward()
-                scaler.unscale_(optimizer)
-
-                nn.utils.clip_grad_norm_(student.parameters(), 1.0)
-
-                scaler.step(optimizer)
-                scaler.update()
+                # Weight micro-batch means by sample count, then normalize
+                # once per update (including a short final accumulation group).
+                b = mask.shape[0]
+                scaler.scale(objective * b).backward()
+                accumulated_samples += b
+                if ((batch_idx + 1) % accumulation_steps == 0
+                        or batch_idx + 1 == len(loader)):
+                    scaler.unscale_(optimizer)
+                    for param in student.parameters():
+                        if param.grad is not None:
+                            param.grad.div_(accumulated_samples)
+                    nn.utils.clip_grad_norm_(
+                        student.parameters(), 1.0, error_if_nonfinite=True
+                    )
+                    scaler.step(optimizer)
+                    scaler.update()
+                    optimizer.zero_grad(set_to_none=True)
+                    accumulated_samples = 0
         # Aggregate metrics without retaining the computation graph.
         with torch.no_grad():
             b = mask.shape[0]
             count += b
-            for key, value in {"total": total, **losses}.items():
+            for key, value in {"total": total, "objective": objective, **losses}.items():
                 sums[key] = sums.get(key, 0.0) + b * value.item()
             values = np.array([v.item() for v in levels]) * b
             level_sums = values if level_sums is None else level_sums + values
-            if matrices is None:
-                n = hr_logits.shape[1]
-                matrices = {
-                    k: torch.zeros(n, n, dtype=torch.long, device=device)
-                    for k in branches
-                }
             probabilities = {"hr": hr_logits.float().softmax(1)}
             if lr_logits is not None:
                 probabilities["lr"] = lr_logits.float().softmax(1)
@@ -1027,23 +1013,21 @@ def run_epoch(
                     probabilities["lr"] + probabilities["hr"]
                 ) / 2
             for k, probs in probabilities.items():
-                pred = probs.argmax(1)
-                update_confusion(matrices[k], pred, mask)
-                if evaluate_objects:
-                    objects[k] += object_counts(pred, mask, probs[:, 1])
-            pbar.set_postfix({k: f"{v/count:.6f}" for k, v in sums.items()})
+                metrics[k].update(probs.argmax(1), mask)
+            pbar.set_postfix({
+                "total": f"{sums['total']/count:.6f}",
+                "feat": f"{sums['feature']/count:.6f}",
+                "hr_seg": f"{sums['hr_seg']/count:.6f}",
+                **(
+                    {"lr_seg": f"{sums['lr_seg']/count:.6f}"}
+                    if "lr_seg" in sums else {}
+                ),
+            })
     return {
         **{k: v / count for k, v in sums.items()},
         "levels": (level_sums / count).tolist(),
-        "loss_weights": {
-            "feature": FEATURE_LOSS_WEIGHT,
-            "hr_seg": 1.0,
-            "lr_seg": 1.0 if student.train_mode == "dual" else 0.0,
-        },
-        **{
-            k: {**scores(v), **(object_scores(objects[k]) if evaluate_objects else {})}
-            for k, v in matrices.items()
-        },
+        "loss_weights": weights,
+        **{k: metric.compute_training() for k, metric in metrics.items()},
     }
 
 
@@ -1193,14 +1177,24 @@ def setup_training(teacher, train_loader):
         ),
         architecture=None if checkpoint is None else checkpoint.get("architecture"),
     )
+    if checkpoint is not None and checkpoint.get("train_mode", "dual") != TRAIN_MODE:
+        raise ValueError("Checkpoint train mode differs from TRAIN_MODE")
     # Optimize student parameters only; the teacher stays frozen.
     optimizer = torch.optim.AdamW(
         student.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY, amsgrad=True
     )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=EPOCHS)
-    scaler = torch.amp.GradScaler("cuda", enabled=USE_AMP and DEVICE.type == "cuda")
+    # BF16 has FP32-like dynamic range and does not require loss scaling.
+    scaler = torch.amp.GradScaler("cuda", enabled=False)
     normalizer = load_normalizer(teacher, train_loader, checkpoint)
-    start_epoch, best_score, history = 0, float("-inf"), {}
+    start_epoch, best_score, history = 0, float("inf"), {}
+
+    # Keep tracking metadata outside the model state_dict for compatibility.
+    student.wandb_run_id = None
+    student.wandb_run_project = None
+    student.wandb_run_entity = None
+    student.legacy_best_pending = False
+    student.best_pixel_iou = float("-inf")
 
     # Restore optimizer and scheduler state for a continuous training run.
     if checkpoint is not None:
@@ -1209,8 +1203,20 @@ def setup_training(teacher, train_loader):
         scheduler.load_state_dict(checkpoint["scheduler"])
         scaler.load_state_dict(checkpoint["scaler"])
         start_epoch = checkpoint["epoch"]
-        best_score = checkpoint["best"]
         history = checkpoint["history"]
+        student.best_pixel_iou = checkpoint.get("best_pixel_iou", float("-inf"))
+        student.wandb_run_id = checkpoint.get("wandb_run_id")
+        student.wandb_run_project = checkpoint.get("wandb_run_project")
+        student.wandb_run_entity = checkpoint.get("wandb_run_entity")
+        if checkpoint.get("best_monitor") == "val/total":
+            best_score = checkpoint["best_val_loss"]
+            student.legacy_best_pending = checkpoint.get("legacy_best_pending", False)
+        else:
+            # Old checkpoints stored maximum IoU. Never compare IoU with a loss.
+            # Preserve the old best until a new finite validation loss is saved.
+            student.legacy_best_pending = (OUTPUT_DIR / "best.pt").exists()
+            print("Legacy IoU monitor: selecting minimum validation loss from this resumed run.")
+
 
     return (
         student,
@@ -1244,10 +1250,30 @@ def save_checkpoint(
         scheduler: Learning rate scheduler.
         scaler: Gradient scaler.
         epoch: Completed epoch number.
-        best_score: Best validation ensemble mIoU so far.
+        best_score: Lowest finite total validation loss so far.
         history: Dictionary of epoch metrics.
         improved: Whether this epoch achieved a new best score.
     """
+    # Archive an IoU-selected best only when replacing it with a new loss-selected best.
+    if improved and getattr(student, "legacy_best_pending", False):
+        old_best = OUTPUT_DIR / "best.pt"
+        if old_best.exists():
+            archive = OUTPUT_DIR / "best_iou.pt"
+            index = 1
+            while archive.exists():
+                archive = OUTPUT_DIR / f"best_iou_{index}.pt"
+                index += 1
+            old_best.rename(archive)
+            print(f"Archived previous IoU-selected checkpoint: {archive}")
+        student.legacy_best_pending = False
+
+    # Independently select the best validation pixel IoU.
+    branch = "ensemble" if student.train_mode == "dual" else "hr"
+    pixel_iou = history[epoch]["val"][branch]["pixel_iou"]
+    iou_improved = np.isfinite(pixel_iou) and pixel_iou > student.best_pixel_iou
+    if iou_improved:
+        student.best_pixel_iou = float(pixel_iou)
+
     # Store everything needed to resume training or run inference.
     state = {
         "student": student.state_dict(),
@@ -1260,18 +1286,30 @@ def save_checkpoint(
         "scaler": scaler.state_dict(),
         "epoch": epoch,
         "best": best_score,
+        "best_val_loss": best_score,
+        "best_pixel_iou": student.best_pixel_iou,
+        "best_monitor": "val/total",
+        "best_mode": "min",
+        "legacy_best_pending": getattr(student, "legacy_best_pending", False),
+        "wandb_run_id": getattr(student, "wandb_run_id", None),
+        "wandb_run_project": getattr(student, "wandb_run_project", None),
+        "wandb_run_entity": getattr(student, "wandb_run_entity", None),
         "history": history,
-        "loss_weights": {
-            "feature": FEATURE_LOSS_WEIGHT,
-            "hr_seg": 1.0,
-            "lr_seg": 1.0 if student.train_mode == "dual" else 0.0,
-        },
+        "feature_loss_weight": FEATURE_LOSS_WEIGHT,
+        "feature_mse_masked": False,
+        "hr_seg_loss_weight": HR_SEG_LOSS_WEIGHT,
+        "lr_seg_loss_weight": LR_SEG_LOSS_WEIGHT,
+        "feature_warmup_epochs": FEATURE_WARMUP_EPOCHS,
+        "seg_rampup_epochs": SEG_RAMPUP_EPOCHS,
+        "loss_weights": history[epoch]["train"]["loss_weights"],
     }
     # Save history every epoch and retain the best validation checkpoint.
     np.save(OUTPUT_DIR / "history.npy", history, allow_pickle=True)
-    torch.save(state, RESUME_CHECKPOINT)
     if improved:
         torch.save(state, OUTPUT_DIR / "best.pt")
+    if iou_improved:
+        torch.save(state, OUTPUT_DIR / "best_pixel_iou.pt")
+    torch.save(state, RESUME_CHECKPOINT)
     if epoch % 5 == 0:
         torch.save(state, OUTPUT_DIR / f"checkpoint_epoch_{epoch}.pt")
 
@@ -1298,13 +1336,15 @@ def print_epoch(epoch, train, val):
     print(f"\n{'=' * 97}")
     print(f"EPOCH {epoch}/{EPOCHS} | SUMMARY")
     print("=" * 97)
+    print("Optimization weights:", train["loss_weights"])
     table(
-        "LOSSES (weighted total; raw components)",
+        "LOSSES (fixed monitor; scheduled objective; raw components)",
         ("Train", "Val"),
         [
             (label, (train[key], val[key]))
             for key, label in (
-                ("total", "Total"),
+                ("total", "Total (fixed monitor)"),
+                ("objective", "Optimization objective"),
                 ("feature", "Feature MSE"),
                 ("lr_seg", "LR segmentation"),
                 ("hr_seg", "HR segmentation"),
@@ -1344,8 +1384,6 @@ def print_epoch(epoch, train, val):
                 )
             ],
         )
-    else:
-        print(f"\nObject metrics: evaluated every {OBJECT_METRIC_INTERVAL} epochs.")
     table(
         "PIXEL METRICS",
         headers,
@@ -1749,20 +1787,25 @@ def plot_history(
         "ensemble": "Ensemble",
     }
 
-    print(f"Best checkpoint: Epoch {best_epoch}")
-    print(f"Best validation mIoU: {checkpoint['best']:.4f}")
+    print(f"Loaded checkpoint: Epoch {best_epoch}")
+    if checkpoint.get("best_monitor") == "val/total":
+        print(f"Best validation loss: {checkpoint['best_val_loss']:.6f}")
+    else:
+        print(f"Legacy best validation mIoU: {checkpoint['best']:.4f}")
 
     branches = {k: v for k, v in branches.items() if k in history[best_epoch]["val"]}
     # Plot training and validation losses.
     losses = {
-        "total": "Total loss",
+        "total": "Total (fixed monitor)",
+        "objective": "Optimization objective",
         "feature": "Feature reconstruction MSE",
         "hr_seg": "HR segmentation loss",
         "lr_seg": "LR segmentation loss",
     }
 
     losses = {k: v for k, v in losses.items() if k in history[best_epoch]["val"]}
-    fig, axes = plt.subplots(2, 2, figsize=(14, 8))
+    nrows = (len(losses) + 1) // 2
+    fig, axes = plt.subplots(nrows, 2, figsize=(14, 4 * nrows), squeeze=False)
     for ax in list(axes.flat)[len(losses) :]:
         ax.axis("off")
 
@@ -1871,10 +1914,127 @@ def plot_history(
     return history
 
 
+def init_wandb(student, train_loader, optimizer):
+    """Initialize optional epoch-level W&B tracking and resume by run ID."""
+    if not USE_WANDB or WANDB_MODE == "disabled":
+        return None
+    try:
+        import wandb
+    except ImportError as exc:
+        raise ImportError(
+            "W&B tracking is enabled. Install wandb or set WANDB_MODE=disabled."
+        ) from exc
+
+    run_id = getattr(student, "wandb_run_id", None)
+    previous_project = getattr(student, "wandb_run_project", None)
+    previous_entity = getattr(student, "wandb_run_entity", None)
+    entity = WANDB_ENTITY or previous_entity
+    if previous_project not in (None, WANDB_PROJECT) or (
+        WANDB_ENTITY is not None and previous_entity not in (None, WANDB_ENTITY)
+    ):
+        run_id = None
+
+    config = {
+        "train_mode": student.train_mode,
+        "predictor_type": student.predictor_type,
+        "architecture": student.architecture,
+        "teacher_checkpoint": HR_CHECKPOINT,
+        "lr_checkpoint": LR_CHECKPOINT,
+        "encoder_weights": LR_ENCODER_WEIGHTS,
+        "dataset_config": CONFIG_PATH,
+        "batch_size": train_loader.batch_size,
+        "accumulation_steps": ACCUMULATION_STEPS,
+        "effective_batch_size": train_loader.batch_size * ACCUMULATION_STEPS,
+        "epochs": EPOCHS,
+        "learning_rate": optimizer.param_groups[0].get("initial_lr", LEARNING_RATE),
+        "weight_decay": optimizer.param_groups[0]["weight_decay"],
+        "scheduler": "CosineAnnealingLR",
+        "optimizer": "AdamW",
+        "feature_loss_weight": FEATURE_LOSS_WEIGHT,
+        "feature_mse_masked": False,
+        "hr_seg_loss_weight": HR_SEG_LOSS_WEIGHT,
+        "lr_seg_loss_weight": LR_SEG_LOSS_WEIGHT if student.train_mode == "dual" else 0.0,
+        "feature_warmup_epochs": FEATURE_WARMUP_EPOCHS,
+        "seg_rampup_epochs": SEG_RAMPUP_EPOCHS,
+        "seg_class_weights": list(SEG_CLASS_WEIGHTS),
+        "ignore_index": SEG_IGNORE_INDEX,
+        "seed": SEED,
+        "mixed_precision": "bf16" if amp_enabled(DEVICE) else "fp32",
+        "hidden_channels": HIDDEN_CHANNELS,
+        "num_res_blocks": NUM_RES_BLOCKS,
+        "best_monitor": "val/total",
+        "best_mode": "min",
+        "object_metrics_every_val_epoch": True,
+    }
+    config["feature_objective"] = "deterministic_mse"
+
+    kwargs = dict(
+        project=WANDB_PROJECT,
+        entity=entity,
+        name=WANDB_RUN_NAME,
+        mode=WANDB_MODE,
+        config=config,
+        group="dual-pathways",
+        job_type="train",
+    )
+    if run_id is not None:
+        kwargs.update(id=run_id, resume="allow")
+        # Retain original run config except when user explicitly changes hyperparameters.
+        kwargs["allow_val_change"] = True
+    run = wandb.init(**kwargs)
+    student.wandb_run_id = run.id
+    student.wandb_run_project = run.project
+    student.wandb_run_entity = run.entity
+    run.define_metric("epoch")
+    run.define_metric("train/*", step_metric="epoch")
+    run.define_metric("val/*", step_metric="epoch")
+    run.define_metric("optimizer/*", step_metric="epoch")
+    return run
+
+
+def log_wandb_epoch(run, epoch, train, val, learning_rate, best_score, improved):
+    """Report scalar losses and branch metrics with consistent names."""
+    if run is None:
+        return
+
+    logged = {
+        "epoch": epoch,
+        "optimizer/lr": float(learning_rate),
+        "val/is_best": int(improved),
+    }
+
+    def flatten(prefix, values):
+        for key, value in values.items():
+            name = f"{prefix}/{key}"
+            if isinstance(value, dict):
+                flatten(name, value)
+            elif isinstance(value, (list, tuple)):
+                # Preserve per-class and per-level curves as individual scalars.
+                for i, element in enumerate(value):
+                    if isinstance(element, (int, float, np.number)) and np.isfinite(element):
+                        logged[f"{name}/{i}"] = float(element)
+            elif isinstance(value, (int, float, np.number)) and np.isfinite(value):
+                logged[name] = float(value)
+
+    flatten("train", train)
+    flatten("val", val)
+    if np.isfinite(best_score):
+        logged["val/best_total"] = float(best_score)
+        run.summary["best_val_loss"] = float(best_score)
+    if improved:
+        run.summary["best_epoch"] = epoch
+    if not np.isfinite(val["total"]):
+        logged["val/nonfinite_total"] = 1
+    run.log(logged, step=epoch)
+
+
 def main():
     """Train the dual-pathway model and save validation checkpoints."""
     # Load data and the frozen HR teacher.
     train_loader, val_loader = load_data()
+    print(f"Physical batch size: {train_loader.batch_size}; "
+          f"accumulation steps: {ACCUMULATION_STEPS}; "
+          f"effective batch size: {train_loader.batch_size * ACCUMULATION_STEPS}")
     teacher, _ = load_model(HR_CHECKPOINT)
 
     # Initialize or resume training.
@@ -1889,35 +2049,41 @@ def main():
         history,
     ) = setup_training(teacher, train_loader)
 
-    # Training loop
-    for epoch in range(start_epoch + 1, EPOCHS + 1):
-        # Train and evaluate the current student weights.
-        print(f"\nStarting epoch {epoch}/{EPOCHS}", flush=True)
-        train = run_epoch(
-            student, teacher, normalizer, train_loader, optimizer, scaler, epoch=epoch
-        )
-        val = run_epoch(student, teacher, normalizer, val_loader, epoch=epoch)
-        scheduler.step()
+    if start_epoch >= EPOCHS:
+        print(f"Training already completed ({start_epoch}/{EPOCHS} epochs).")
+        return history
 
-        # Track validation performance and save progress.
-        history[epoch] = {"train": train, "val": val}
-        score = val["ensemble" if student.train_mode == "dual" else "hr"]["miou"]
-        improved = score > best_score
-        if improved:
-            best_score = score
+    run = init_wandb(student, train_loader, optimizer)
+    try:
+        for epoch in range(start_epoch + 1, EPOCHS + 1):
+            print(f"\nStarting epoch {epoch}/{EPOCHS}", flush=True)
+            learning_rate = optimizer.param_groups[0]["lr"]
+            train = run_epoch(
+                student, teacher, normalizer, train_loader, optimizer, scaler, epoch=epoch
+            )
+            val = run_epoch(student, teacher, normalizer, val_loader, epoch=epoch)
+            scheduler.step()
 
-        print_epoch(epoch, train, val)
-        save_checkpoint(
-            student,
-            normalizer,
-            optimizer,
-            scheduler,
-            scaler,
-            epoch,
-            best_score,
-            history,
-            improved,
-        )
+            history[epoch] = {"train": train, "val": val}
+            score = val["total"]
+            improved = np.isfinite(score) and score < best_score
+            if improved:
+                best_score = score
+
+            print_epoch(epoch, train, val)
+            save_checkpoint(
+                student, normalizer, optimizer, scheduler, scaler,
+                epoch, best_score, history, improved,
+            )
+            log_wandb_epoch(run, epoch, train, val, learning_rate, best_score, improved)
+    except BaseException:
+        if run is not None:
+            run.finish(exit_code=1)
+        raise
+    else:
+        if run is not None:
+            run.finish()
+    return history
 
 
 if __name__ == "__main__":
