@@ -7,30 +7,23 @@ systems on vectorized predictions, not pixel maps.
 from pathlib import Path
 import csv
 import torch.nn.functional as F
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
-import rasterio.features
 import torch
-from ftw_tools.training.metrics import get_object_level_metrics
-from scipy.ndimage import distance_transform_edt
-from torch.utils.data import DataLoader
-from torchmetrics import JaccardIndex, MetricCollection, Precision, Recall
-from tqdm import tqdm
 
 from ftw_planet.dual_pathway import decode_hr_features
-from ftw_planet.dual_pathway import load_trained, HR_CHECKPOINT
+from ftw_planet.dual_pathway import load_trained as load_deterministic, HR_CHECKPOINT
 from ftw_planet.inference import (
     load_task,
     pad_to_min,
     predict,
     predict_tta,
-    watershed_instances,
 )
 
 from ftw_planet.eval import (
-    _make_dataset as _reference_make_dataset, _extract_shapes, _match_shapes, _boundary_pixels, _symmetric_chamfer,
-    _aggregate, AP_IOU_THRESHOLDS, CSV_COLUMNS as ftp_columns, S2_SCALE, GSD_M,
+    _make_dataset as _reference_make_dataset, evaluate_dataset,
+    CSV_COLUMNS as ftp_columns, S2_SCALE, GSD_M,
 )
 from ftw_planet.datasets import PLANET_SR_SCALE, FTWPlanet, FTWPlanetFusion
 
@@ -94,107 +87,14 @@ def native_baseline_probs(model, image, mask, tta, min_pad_size, s2_mask):
     )
 
 
-@torch.inference_mode()
 def evaluate_country(
-    dataset,
-    probability_fn,
-    device,
-    country,
-    num_workers,
-    watershed,
-    h_min,
+    dataset, probability_fn, device, country, num_workers, watershed, h_min,
     iou_threshold=0.5,
 ):
-    """One FTP scoring loop for every pathway, on the original HR mask grid."""
-    dl = DataLoader(
-        dataset, batch_size=1, shuffle=False, num_workers=num_workers, pin_memory=True
-    )
-    gsd_m = GSD_M["planet"]
-    metrics = MetricCollection(
-        [
-            JaccardIndex(task="multiclass", average="none", num_classes=2, ignore_index=3),
-            Precision(task="multiclass", average="none", num_classes=2, ignore_index=3),
-            Recall(task="multiclass", average="none", num_classes=2, ignore_index=3),
-        ]
-    ).to(device)
-    obj_pix = [0, 0, 0]  # tp, fp, fn from connected components
-    obj_ws = [0, 0, 0]  # tp, fp, fn from watershed instances
-    counts = {t: [0, 0, 0] for t in AP_IOU_THRESHOLDS}  # per-threshold poly counts
-    matched_ious: list[float] = []
-    chamfer_px: list[float] = []
-    poly_deltas: list[int] = []
-
-    for batch in tqdm(dl, desc=country, leave=False):
-        mask = batch["mask"].to(device).long()
-        if mask.ndim == 4 and mask.shape[1] == 1:
-            mask = mask[:, 0]
-        h, w = mask.shape[-2:]
-        probs = probability_fn(batch, mask)
-        seg_pred = probs.argmax(dim=1)  # (1, H, W) 0/1/2
-
-        # Collapse 3-class to 2-class field metrics (boundary -> background).
-        mask_eval = mask.clone()
-        mask_eval[mask_eval == 2] = 0
-        mask_eval[mask == 3] = 3  # keep padded ignore
-        metrics.update((seg_pred == 1).long(), mask_eval)
-
-        seg_np = seg_pred.squeeze(0).cpu().numpy().astype(np.uint8)[:h, :w]
-        gt_np = mask_eval.squeeze(0).cpu().numpy().astype(np.uint8)[:h, :w]
-
-        # Object metrics from connected components of the predicted field class.
-        tps, fps, fns = get_object_level_metrics(
-            gt_np, (seg_np == 1).astype(np.uint8), iou_threshold=iou_threshold
-        )
-        obj_pix[0] += tps
-        obj_pix[1] += fps
-        obj_pix[2] += fns
-
-        if watershed:
-            boundary = (seg_np == 2).astype(np.uint8)
-            dist = distance_transform_edt(boundary == 0).astype(np.float32)
-            inst = watershed_instances(seg_np, dist, h_min=h_min)
-            pred_bin = (inst > 0).astype(np.uint8)
-            tps, fps, fns = get_object_level_metrics(
-                gt_np, pred_bin, iou_threshold=iou_threshold
-            )
-            obj_ws[0] += tps
-            obj_ws[1] += fps
-            obj_ws[2] += fns
-        else:
-            pred_bin = (seg_np == 1).astype(np.uint8)
-
-        # Polygon-level PQ / AP / count delta / boundary error.
-        gt_shapes = _extract_shapes((gt_np == 1).astype(np.uint8))
-        pred_shapes = _extract_shapes(pred_bin)
-        poly_deltas.append(abs(len(pred_shapes) - len(gt_shapes)))
-        per_t, matched_low = _match_shapes(gt_shapes, pred_shapes)
-        for t, (tp, fp, fn) in per_t.items():
-            counts[t][0] += tp
-            counts[t][1] += fp
-            counts[t][2] += fn
-        matched_ious.extend(iou for _, _, iou in matched_low)
-        # Chamfer over IoU>=0.5 matched pairs (rasterize each matched shape).
-        for i, j, _ in matched_low:
-            pm = rasterio.features.rasterize(
-                [pred_shapes[j]], out_shape=pred_bin.shape, dtype=np.uint8
-            )
-            gm = rasterio.features.rasterize(
-                [gt_shapes[i]], out_shape=pred_bin.shape, dtype=np.uint8
-            )
-            c = _symmetric_chamfer(_boundary_pixels(pm), _boundary_pixels(gm))
-            if c is not None:
-                chamfer_px.append(c)
-
-    return _aggregate(
-        metrics,
-        obj_pix,
-        obj_ws,
-        counts,
-        matched_ious,
-        chamfer_px,
-        poly_deltas,
-        gsd_m,
-        watershed,
+    """Delegate all scoring to the shared FTP evaluator on the HR grid."""
+    return evaluate_dataset(
+        dataset, probability_fn, device, country, num_workers, watershed,
+        h_min, iou_threshold, gsd_m=GSD_M["planet"],
     )
 
 
@@ -223,6 +123,17 @@ def native_teacher_probs(model, image, mask, tta, min_pad_size):
     return probs[..., :h, :w]
 
 
+def load_trained(checkpoint_path, device):
+    """Dispatch to the model implementation recorded in the checkpoint."""
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    predictor_type = checkpoint.get("predictor_type", "unet")
+    del checkpoint
+    if predictor_type == "flow_unet":
+        from ftw_planet.dual_pathway_flow import load_trained as load_flow
+        return load_flow(checkpoint_path, device=device)
+    return load_deterministic(checkpoint_path, device=device)
+
+
 class _DualPathwayModel(torch.nn.Module):
     def __init__(self, student, teacher, normalizer, pathway):
         super().__init__()
@@ -230,9 +141,24 @@ class _DualPathwayModel(torch.nn.Module):
         self.teacher = teacher
         self.normalizer = normalizer
         self.pathway = pathway
+        self.generator = None
 
     def forward(self, x):
-        features, lr_logits = self.student(x)
+        # Do not generate HR features when only the LR head is requested.
+        flow = getattr(self.student, "predictor_type", None) == "flow_unet"
+        if flow:
+            conditions, lr_logits = self.student.encode(x)
+            if self.pathway == "hr":
+                if self.generator is None:
+                    self.generator = torch.Generator(device=x.device).manual_seed(7)
+                features = self.student.sample(conditions, generator=self.generator)
+        elif self.pathway == "lr":
+            # Use the direct deterministic encoder/decoder without the HR predictor.
+            lr_model = self.student.lr_model
+            conditions = lr_model.encoder(x)
+            lr_logits = lr_model.segmentation_head(lr_model.decoder(conditions))
+        else:
+            features, lr_logits = self.student(x)
         if self.pathway == "lr":
             logits = lr_logits
         else:
@@ -282,7 +208,7 @@ def evaluate_checkpoint(
 ):
     """Shared FTP metrics and aggregation; paired HR labels by default."""
     from ftw_planet.evaluation import DENSE_LABEL_COUNTRIES, macro_average
-    s2_root = str(s2_root or Path(root) / "ftw"),
+    s2_root = str(s2_root or Path(root) / "ftw")
     countries = (
         list(DENSE_LABEL_COUNTRIES)
         if countries is None
@@ -307,6 +233,9 @@ def evaluate_checkpoint(
     if include_teacher:
         available.insert(0, "teacher")
     pathways = available if pathways is None else pathways
+    if student is not None and student.train_mode == "hr_only":
+        if set(pathways) & {"lr", "ensemble"}:
+            raise ValueError("An hr_only checkpoint has no LR segmentation head")
     teacher_checkpoint = teacher_checkpoint or HR_CHECKPOINT
     baseline = load_task(lr_checkpoint, device) if "baseline" in pathways else None
     teacher_task = (
@@ -329,8 +258,9 @@ def evaluate_checkpoint(
         return {k: (f"{v:.6f}" if isinstance(v, float) else v) for k, v in m.items()}
 
     def report(label, m):
+        object_f1 = m["object_ws_f1"] if watershed else m["object_pix_f1"]
         print(
-            f"{label}: IoU={m['pixel_level_iou']:.4f} PQ={m['pq']:.4f} Object F1={m.get('object_ws_f1', m['object_pix_f1']):.4f}"
+            f"{label}: IoU={m['pixel_level_iou']:.4f} PQ={m['pq']:.4f} Object F1={object_f1:.4f}"
         )
 
     with out.open("w", newline="") as f:
@@ -448,7 +378,7 @@ def evaluate_checkpoint(
 def visualize_comparison(
     country="austria",
     sample_indices=(0, 1, 2),
-    checkpoint_path="outputs/dual_pathway/best.pt",
+    checkpoint_path="outputs/dual_pathway_unet/best.pt",
     lr_checkpoint="logs/best_checkpoints/prue_efnetb7_ccby_checkpoint.ckpt",
     root="data",
     split="test",

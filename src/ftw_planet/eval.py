@@ -141,6 +141,167 @@ def _symmetric_chamfer(pred_bd: np.ndarray, gt_bd: np.ndarray) -> float | None:
     return 0.5 * (d1 + d2)
 
 
+class EvaluationAccumulator:
+    """Shared FTP scoring state, updated from class maps on the GT grid.
+
+    Training uses pixel metrics and optionally connected-component objects.
+    Full evaluation additionally enables watershed and polygon metrics.
+    Original FTP matching, thresholds and aggregation are reused.
+    """
+
+    def __init__(
+        self, device, *, objects=True, watershed=True, polygons=True,
+        h_min=2.0, iou_threshold=0.5, gsd_m=3.0, per_class=False,
+    ):
+        self.objects = objects
+        self.watershed = watershed
+        self.polygons = polygons
+        self.h_min = h_min
+        self.iou_threshold = iou_threshold
+        self.gsd_m = gsd_m
+        self.metrics = MetricCollection([
+            JaccardIndex(task="multiclass", average="none", num_classes=2, ignore_index=3),
+            Precision(task="multiclass", average="none", num_classes=2, ignore_index=3),
+            Recall(task="multiclass", average="none", num_classes=2, ignore_index=3),
+        ]).to(device)
+        self.confusion = (
+            torch.zeros((3, 3), dtype=torch.long, device=device) if per_class else None
+        )
+        self.obj_pix = [0, 0, 0]
+        self.obj_ws = [0, 0, 0]
+        self.counts = {t: [0, 0, 0] for t in AP_IOU_THRESHOLDS}
+        self.matched_ious = []
+        self.chamfer_px = []
+        self.poly_deltas = []
+
+    @torch.no_grad()
+    def update(self, prediction, mask):
+        """Accumulate BHW predictions and masks, including ignore label 3."""
+        if mask.ndim == 4 and mask.shape[1] == 1:
+            mask = mask[:, 0]
+        mask = mask.long()
+        prediction = prediction.long()
+        mask_eval = mask.clone()
+        mask_eval[mask_eval == 2] = 0
+        self.metrics.update((prediction == 1).long(), mask_eval)
+        if self.confusion is not None:
+            valid = (mask >= 0) & (mask < 3)
+            indices = 3 * mask[valid] + prediction[valid]
+            self.confusion += torch.bincount(indices, minlength=9).reshape(3, 3)
+        if self.objects:
+            for seg_np, gt_np in zip(
+                prediction.cpu().numpy().astype(np.uint8),
+                mask_eval.cpu().numpy().astype(np.uint8),
+            ):
+                self._update_objects(seg_np, gt_np)
+
+    def _update_objects(self, seg_np, gt_np):
+        """Use the original FTP matching pipeline on one patch."""
+        # Object metrics from connected components of the predicted field class.
+        tps, fps, fns = get_object_level_metrics(
+            gt_np, (seg_np == 1).astype(np.uint8), iou_threshold=self.iou_threshold
+        )
+        self.obj_pix[0] += tps
+        self.obj_pix[1] += fps
+        self.obj_pix[2] += fns
+
+        if self.watershed:
+            boundary = (seg_np == 2).astype(np.uint8)
+            dist = distance_transform_edt(boundary == 0).astype(np.float32)
+            inst = watershed_instances(seg_np, dist, h_min=self.h_min)
+            pred_bin = (inst > 0).astype(np.uint8)
+            tps, fps, fns = get_object_level_metrics(gt_np, pred_bin, iou_threshold=self.iou_threshold)
+            self.obj_ws[0] += tps
+            self.obj_ws[1] += fps
+            self.obj_ws[2] += fns
+        else:
+            pred_bin = (seg_np == 1).astype(np.uint8)
+
+        if not self.polygons:
+            return
+
+        # Polygon-level PQ / AP / count delta / boundary error.
+        gt_shapes = _extract_shapes((gt_np == 1).astype(np.uint8))
+        pred_shapes = _extract_shapes(pred_bin)
+        self.poly_deltas.append(abs(len(pred_shapes) - len(gt_shapes)))
+        per_t, matched_low = _match_shapes(gt_shapes, pred_shapes)
+        for t, (tp, fp, fn) in per_t.items():
+            self.counts[t][0] += tp
+            self.counts[t][1] += fp
+            self.counts[t][2] += fn
+        self.matched_ious.extend(iou for _, _, iou in matched_low)
+        # Chamfer over IoU>=0.5 matched pairs (rasterize each matched shape).
+        for i, j, _ in matched_low:
+            pm = rasterio.features.rasterize(
+                [pred_shapes[j]], out_shape=pred_bin.shape, dtype=np.uint8
+            )
+            gm = rasterio.features.rasterize(
+                [gt_shapes[i]], out_shape=pred_bin.shape, dtype=np.uint8
+            )
+            c = _symmetric_chamfer(_boundary_pixels(pm), _boundary_pixels(gm))
+            if c is not None:
+                self.chamfer_px.append(c)
+
+    def compute(self):
+        """Return full FTP metrics for test/evaluation CSVs."""
+        return _aggregate(
+            self.metrics, self.obj_pix, self.obj_ws, self.counts,
+            self.matched_ious, self.chamfer_px, self.poly_deltas,
+            self.gsd_m, self.watershed,
+        )
+
+    def compute_training(self):
+        """Return existing training history keys using shared FTP metrics."""
+        pixel = _field_pixel_scores(self.metrics)
+        iou = pixel["pixel_level_iou"]
+        m = self.confusion.float()
+        tp = m.diag()
+        union = m.sum(0) + m.sum(1) - tp
+        present = union > 0
+        class_iou = (tp / union.clamp_min(1)).masked_fill(~present, float("nan"))
+        class_f1 = (2 * tp / (union + tp).clamp_min(1)).masked_fill(~present, float("nan"))
+        out = {
+            "pixel_iou": iou,
+            "pixel_precision": pixel["pixel_level_precision"],
+            "pixel_recall": pixel["pixel_level_recall"],
+            "pixel_f1": 2 * iou / (1 + iou),
+            "miou": class_iou[present].mean().item(),
+            "f1": class_f1[present].mean().item(),
+            "iou_per_class": class_iou.tolist(),
+            "f1_per_class": class_f1.tolist(),
+        }
+        if self.objects:
+            p, r, f = _f1(*self.obj_pix)
+            out.update(object_precision=p, object_recall=r, object_f1=f)
+        return out
+
+
+@torch.inference_mode()
+def evaluate_dataset(
+    dataset, probability_fn, device, country, num_workers, watershed, h_min,
+    iou_threshold=0.5, *, gsd_m=3.0,
+):
+    """Score any dataset and inference callback with the same FTP evaluator.
+
+    The callback receives (batch, mask) and returns BCHW probabilities on
+    the original mask grid. It owns model-specific inference/preprocessing.
+    """
+    loader = DataLoader(
+        dataset, batch_size=1, shuffle=False, num_workers=num_workers, pin_memory=True,
+    )
+    accumulator = EvaluationAccumulator(
+        device, watershed=watershed, h_min=h_min,
+        iou_threshold=iou_threshold, gsd_m=gsd_m,
+    )
+    for batch in tqdm(loader, desc=country, leave=False):
+        mask = batch["mask"].to(device).long()
+        if mask.ndim == 4 and mask.shape[1] == 1:
+            mask = mask[:, 0]
+        probs = probability_fn(batch, mask)
+        accumulator.update(probs.argmax(dim=1), mask)
+    return accumulator.compute()
+
+
 def evaluate_country(
     task: torch.nn.Module,
     device: torch.device,
@@ -157,84 +318,17 @@ def evaluate_country(
 ) -> dict[str, float]:
     model = cast("torch.nn.Module", task.model)
     ds, scale = _make_dataset(country, root, split, backend)
-    dl = DataLoader(ds, batch_size=1, shuffle=False, num_workers=num_workers, pin_memory=True)
     gsd_m = GSD_M[backend]
 
-    metrics = MetricCollection(
-        [
-            JaccardIndex(task="multiclass", average="none", num_classes=2, ignore_index=3),
-            Precision(task="multiclass", average="none", num_classes=2, ignore_index=3),
-            Recall(task="multiclass", average="none", num_classes=2, ignore_index=3),
-        ]
-    ).to(device)
-    obj_pix = [0, 0, 0]  # tp, fp, fn from connected components
-    obj_ws = [0, 0, 0]  # tp, fp, fn from watershed instances
-    counts = {t: [0, 0, 0] for t in AP_IOU_THRESHOLDS}  # per-threshold poly counts
-    matched_ious: list[float] = []
-    chamfer_px: list[float] = []
-    poly_deltas: list[int] = []
-
-    for batch in tqdm(dl, desc=country, leave=False):
+    def probability_fn(batch, mask):
         image = batch["image"].to(device) / scale
-        mask = batch["mask"].to(device)
-        image, mask, h, w = pad_to_min(image, mask, min_size=min_pad_size)
-
+        image, _, h, w = pad_to_min(image, mask, min_size=min_pad_size)
         probs = predict_tta(model, image) if tta else predict(model, image)
-        seg_pred = probs.argmax(dim=1)  # (1, H, W) 0/1/2
+        return probs[..., :h, :w]
 
-        # Collapse 3-class to 2-class field metrics (boundary -> background).
-        mask_eval = mask.clone()
-        mask_eval[mask_eval == 2] = 0
-        mask_eval[mask == 3] = 3  # keep padded ignore
-        metrics.update((seg_pred == 1).long(), mask_eval)
-
-        seg_np = seg_pred.squeeze(0).cpu().numpy().astype(np.uint8)[:h, :w]
-        gt_np = mask_eval.squeeze(0).cpu().numpy().astype(np.uint8)[:h, :w]
-
-        # Object metrics from connected components of the predicted field class.
-        tps, fps, fns = get_object_level_metrics(
-            gt_np, (seg_np == 1).astype(np.uint8), iou_threshold=iou_threshold
-        )
-        obj_pix[0] += tps
-        obj_pix[1] += fps
-        obj_pix[2] += fns
-
-        if watershed:
-            boundary = (seg_np == 2).astype(np.uint8)
-            dist = distance_transform_edt(boundary == 0).astype(np.float32)
-            inst = watershed_instances(seg_np, dist, h_min=h_min)
-            pred_bin = (inst > 0).astype(np.uint8)
-            tps, fps, fns = get_object_level_metrics(gt_np, pred_bin, iou_threshold=iou_threshold)
-            obj_ws[0] += tps
-            obj_ws[1] += fps
-            obj_ws[2] += fns
-        else:
-            pred_bin = (seg_np == 1).astype(np.uint8)
-
-        # Polygon-level PQ / AP / count delta / boundary error.
-        gt_shapes = _extract_shapes((gt_np == 1).astype(np.uint8))
-        pred_shapes = _extract_shapes(pred_bin)
-        poly_deltas.append(abs(len(pred_shapes) - len(gt_shapes)))
-        per_t, matched_low = _match_shapes(gt_shapes, pred_shapes)
-        for t, (tp, fp, fn) in per_t.items():
-            counts[t][0] += tp
-            counts[t][1] += fp
-            counts[t][2] += fn
-        matched_ious.extend(iou for _, _, iou in matched_low)
-        # Chamfer over IoU>=0.5 matched pairs (rasterize each matched shape).
-        for i, j, _ in matched_low:
-            pm = rasterio.features.rasterize(
-                [pred_shapes[j]], out_shape=pred_bin.shape, dtype=np.uint8
-            )
-            gm = rasterio.features.rasterize(
-                [gt_shapes[i]], out_shape=pred_bin.shape, dtype=np.uint8
-            )
-            c = _symmetric_chamfer(_boundary_pixels(pm), _boundary_pixels(gm))
-            if c is not None:
-                chamfer_px.append(c)
-
-    return _aggregate(
-        metrics, obj_pix, obj_ws, counts, matched_ious, chamfer_px, poly_deltas, gsd_m, watershed
+    return evaluate_dataset(
+        ds, probability_fn, device, country, num_workers, watershed, h_min,
+        iou_threshold, gsd_m=gsd_m,
     )
 
 
@@ -242,6 +336,16 @@ def _f1(tp: int, fp: int, fn: int) -> tuple[float, float, float]:
     p = tp / max(tp + fp, 1)
     r = tp / max(tp + fn, 1)
     return p, r, (2 * p * r / (p + r)) if (p + r) else 0.0
+
+
+def _field_pixel_scores(metrics):
+    """Extract the field-interior metrics from the shared binary collection."""
+    res = metrics.compute()
+    return {
+        "pixel_level_iou": res["MulticlassJaccardIndex"][1].item(),
+        "pixel_level_precision": res["MulticlassPrecision"][1].item(),
+        "pixel_level_recall": res["MulticlassRecall"][1].item(),
+    }
 
 
 def _aggregate(
@@ -255,7 +359,6 @@ def _aggregate(
     gsd_m: float,
     watershed: bool,
 ) -> dict[str, float]:
-    res = metrics.compute()
     tps, fps, fns = counts[AP_IOU_THRESHOLDS[0]]
     _, _, rq = _f1(tps, fps, fns)
     sq = float(np.mean(matched_ious)) if matched_ious else 0.0
@@ -265,9 +368,7 @@ def _aggregate(
     pp, pr, pf = _f1(*obj_pix)
     out = {
         "n_patches": len(poly_deltas),
-        "pixel_level_iou": res["MulticlassJaccardIndex"][1].item(),
-        "pixel_level_precision": res["MulticlassPrecision"][1].item(),
-        "pixel_level_recall": res["MulticlassRecall"][1].item(),
+        **_field_pixel_scores(metrics),
         "object_pix_precision": pp,
         "object_pix_recall": pr,
         "object_pix_f1": pf,
