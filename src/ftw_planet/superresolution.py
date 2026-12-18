@@ -9,7 +9,6 @@ from pathlib import Path
 import numpy as np
 import torch
 import rasterio
-from ftw_planet.superresolution import process_s2, _lr_grid, _lr_crs
 import matplotlib.pyplot as plt
 from functools import lru_cache
 from matplotlib.colors import ListedColormap, BoundaryNorm
