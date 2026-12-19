@@ -5,15 +5,12 @@ MOSS itself uses discrete categorical replacement and CE; this adaptation
 uses a continuous interpolated Gaussian-to-HR path and unmasked endpoint MSE.
 Training uses a fixed feature loss plus a linear warm-up of both task losses.
 """
-import os
 import math
 from functools import lru_cache
-from pathlib import Path
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import numpy as np
 import segmentation_models_pytorch as smp
 
 import dual_pathway_utils as utils
@@ -25,81 +22,43 @@ from dual_pathway_utils import (
 )
 from dual_pathway_training import log_wandb_epoch
 from dual_pathway_visualization import plot_predictions
-
-# Dataset configuration and pretrained checkpoints.
-CONFIG_PATH = "configs/ftw_fusion_efnet3_512_prueplus.yaml"
-DATA_ROOT = "data"
-
-HR_CHECKPOINT = "logs/best_checkpoints/ftp-b3.ckpt"
-LR_CHECKPOINT = None
-
-# Keep experiment outputs together for automatic resumption.
-TRAIN_MODE = "dual"  # "dual" or "hr_only"
-VERSION = "v1"  # Fresh run for the unmasked MSE comparison.
-PREDICTOR_TYPE = "flow_unet"
-FLOW_PARAMETERIZATION = "continuous_endpoint_v1"
-TRAIN_FLOW_STEPS = 1  # HR task supervision after the feature-only warm-up.
-FLOW_STEPS = 3  # Validation and inference; try 1, 3, 10, 20
-FLOW_KAPPA_POWER = 2.0
-FLOW_TIME_DIM = 128
-OUTPUT_DIR = Path(
-    f"outputs/{TRAIN_MODE}_pathway_{PREDICTOR_TYPE}_{VERSION}" 
-)
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-RESUME_CHECKPOINT = OUTPUT_DIR / "latest.pt"
-NORMALIZER_PATH = OUTPUT_DIR / "feature_normalizer.pt"
-
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-SEED = 7
-
-# Predictor
-HIDDEN_CHANNELS = 32
-NUM_RES_BLOCKS = 2
-
-# Training
-EPOCHS = 100
-BATCH_SIZE = 4  # Physical batch size (training and validation).
-ACCUMULATION_STEPS = 8  # Effective batch size = BATCH_SIZE * ACCUMULATION_STEPS.
-LEARNING_RATE = 1e-3
-WEIGHT_DECAY = 0.01
-
-# Prefer BF16; use FP32 when BF16 is unavailable (never silently use FP16).
-USE_AMP = True
-
-# Three-term objective: feature MSE + LR segmentation + HR segmentation.
-FEATURE_LOSS_WEIGHT = 0.05
-LR_SEG_LOSS_WEIGHT = 1.0
-HR_SEG_LOSS_WEIGHT = 1.0
-
-# Epochs 1–5: feature reconstruction only.
-# Epochs 6 onward: all three loss weights remain fixed.
-FEATURE_WARMUP_EPOCHS = 0
-SEG_RAMPUP_EPOCHS = 0
-DEBUG_FINITE = False  # Extra intermediate checks; loss/gradient checks always on.
-
-# Configure the LR student independently of the frozen HR teacher.
-INIT_FROM_LR_CHECKPOINT = LR_CHECKPOINT is not None
-LR_BACKBONE = "efficientnet-b7"
-LR_IN_CHANNELS = 8
-NUM_CLASSES = 3
-LR_ENCODER_WEIGHTS = "imagenet"
-SEG_IGNORE_INDEX = 3
-SEG_CLASS_WEIGHTS = (0.05, 0.20, 0.75)
-
-# Weights & Biases (set WANDB_MODE=offline or disabled as needed).
-USE_WANDB = True
-WANDB_PROJECT = os.getenv("WANDB_PROJECT", "ftw-planet-dual-pathways")
-WANDB_ENTITY = os.getenv("WANDB_ENTITY") or None
-WANDB_MODE = os.getenv("WANDB_MODE", "online")
-WANDB_RUN_NAME = os.getenv("WANDB_NAME", OUTPUT_DIR.name)
-
-torch.manual_seed(SEED)
-np.random.seed(SEED)
+from dual_pathway_config import load_experiment_config
 
 
-def load_model(checkpoint_path, device=DEVICE):
+_cfg = None
+
+
+def get_config():
+    """Return the active config, loading the default lazily for notebook use."""
+    global _cfg
+    if _cfg is None:
+        _cfg = load_experiment_config(__file__, flow=True)
+    return _cfg
+
+
+def configure(cfg):
+    """Install an explicitly loaded config for this module's training callbacks."""
+    global _cfg
+    if _cfg is not cfg:
+        _cfg = cfg
+        _comparison_resources.cache_clear()
+        _get_seg_loss.cache_clear()
+
+
+def __getattr__(name):
+    """Preserve read access to legacy module constants and cfg."""
+    if name == "cfg":
+        return get_config()
+    if name == "SEG_LOSS":
+        return _get_seg_loss()
+    if name.isupper():
+        cfg = get_config()
+        if name in vars(cfg):
+            return getattr(cfg, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def load_model(checkpoint_path, device=None):
     """Load and freeze a segmentation model from a checkpoint.
 
     Args:
@@ -109,10 +68,12 @@ def load_model(checkpoint_path, device=DEVICE):
     Returns:
         model, hp: Frozen model and checkpoint metadata.
     """
+    cfg = get_config()
+    device = cfg.DEVICE if device is None else device
     return utils.load_model(checkpoint_path, device)
 
 
-def load_data(config_path=CONFIG_PATH, root=DATA_ROOT):
+def load_data(config_path=None, root=None):
     """Build training and validation dataloaders from a YAML configuration.
 
     Args:
@@ -122,7 +83,10 @@ def load_data(config_path=CONFIG_PATH, root=DATA_ROOT):
     Returns:
         Training and validation dataloaders.
     """
-    return utils.load_data(config_path, root, batch_size=BATCH_SIZE)
+    cfg = get_config()
+    config_path = cfg.CONFIG_PATH if config_path is None else config_path
+    root = cfg.DATA_ROOT if root is None else root
+    return utils.load_data(config_path, root, batch_size=cfg.BATCH_SIZE)
 
 
 # Multiscale feature prediction
@@ -136,9 +100,12 @@ class MultiscaleUNet(nn.Module):
         self,
         hr_channels,
         lr_channels,
-        hidden_channels=HIDDEN_CHANNELS,
-        num_res_blocks=NUM_RES_BLOCKS,
+        hidden_channels=None,
+        num_res_blocks=None,
     ):
+        cfg = get_config()
+        hidden_channels = cfg.HIDDEN_CHANNELS if hidden_channels is None else hidden_channels
+        num_res_blocks = cfg.NUM_RES_BLOCKS if num_res_blocks is None else num_res_blocks
         super().__init__()
         self.num_levels = n = len(hr_channels)
         self.widths = widths = tuple(hidden_channels * min(2**i, 4) for i in range(n))
@@ -150,11 +117,11 @@ class MultiscaleUNet(nn.Module):
             [nn.Conv2d(h, w, 1) for h, w in zip(hr_channels, widths)]
         )
         self.time_mlp = nn.Sequential(
-            nn.Linear(FLOW_TIME_DIM, FLOW_TIME_DIM), nn.SiLU(),
-            nn.Linear(FLOW_TIME_DIM, FLOW_TIME_DIM),
+            nn.Linear(cfg.FLOW_TIME_DIM, cfg.FLOW_TIME_DIM), nn.SiLU(),
+            nn.Linear(cfg.FLOW_TIME_DIM, cfg.FLOW_TIME_DIM),
         )
         self.time_projections = nn.ModuleList(
-            [nn.Linear(FLOW_TIME_DIM, w) for w in widths]
+            [nn.Linear(cfg.FLOW_TIME_DIM, w) for w in widths]
         )
         utils.initialize_multiscale_backbone(
             self, hr_channels, lr_channels, num_res_blocks
@@ -162,7 +129,8 @@ class MultiscaleUNet(nn.Module):
 
     def forward(self, lr_features, x_t, t):
         """Predict clean normalized HR features at all scales, conditioned on kappa."""
-        half = FLOW_TIME_DIM // 2
+        cfg = get_config()
+        half = cfg.FLOW_TIME_DIM // 2
         frequencies = torch.exp(-math.log(10000) * torch.arange(
             half, device=t.device, dtype=torch.float32) / (half - 1))
         angles = 1000 * t.float()[:, None] * frequencies[None]
@@ -215,8 +183,8 @@ class DualPathwayModel(nn.Module):
         self,
         lr_model,
         hr_channels,
-        predictor_type=PREDICTOR_TYPE,
-        train_mode=TRAIN_MODE,
+        predictor_type=None,
+        train_mode=None,
     ):
         """Initialize the shared student and feature predictor.
 
@@ -225,6 +193,9 @@ class DualPathwayModel(nn.Module):
             hr_channels: Channel counts of the teacher feature pyramid.
             predictor_type: Feature predictor architecture, flow_endpoint_unet.
         """
+        cfg = get_config()
+        predictor_type = cfg.PREDICTOR_TYPE if predictor_type is None else predictor_type
+        train_mode = cfg.TRAIN_MODE if train_mode is None else train_mode
         super().__init__()
         # Enable gradients throughout the LR encoder and decoder.
         self.lr_model = lr_model.requires_grad_(True)
@@ -251,12 +222,14 @@ class DualPathwayModel(nn.Module):
         """Predict the clean HR feature pyramid from a corrupted state."""
         return self.predictor(conditions, x_t, kappa)
 
-    def sample(self, conditions, steps=FLOW_STEPS, generator=None):
+    def sample(self, conditions, steps=None, generator=None):
         """Generate HR features via continuous endpoint-based integration.
 
         Only the LR pyramid and independent Gaussian noise are used. The
         update is Euler in kappa-space, with a quadratic time grid.
         """
+        cfg = get_config()
+        steps = cfg.FLOW_STEPS if steps is None else steps
         if not isinstance(steps, int) or steps < 1:
             raise ValueError("steps must be a positive integer")
         x = [torch.randn((f.shape[0], c, *f.shape[-2:]), device=f.device,
@@ -268,7 +241,7 @@ class DualPathwayModel(nn.Module):
             k_tensor = torch.full((x[0].shape[0],), k, device=x[0].device,
                                   dtype=torch.float32)
             clean = [f.float() for f in self.endpoint(conditions, x, k_tensor)]
-            if DEBUG_FINITE:
+            if cfg.DEBUG_FINITE:
                 check_finite(f"sample endpoint step {i}", clean)
             # At the final step alpha=1, with no division near the endpoint.
             if i == steps - 1:
@@ -276,23 +249,25 @@ class DualPathwayModel(nn.Module):
             else:
                 alpha = flow_step_fraction(k, k_next)
                 x = [torch.lerp(z, f, alpha) for z, f in zip(x, clean)]
-            if DEBUG_FINITE:
+            if cfg.DEBUG_FINITE:
                 check_finite(f"sample state step {i}", x)
         return x
 
-    def forward(self, lr_image, steps=FLOW_STEPS, generator=None):
+    def forward(self, lr_image, steps=None, generator=None):
         """Generate normalized HR features using LR imagery alone."""
+        cfg = get_config()
+        steps = cfg.FLOW_STEPS if steps is None else steps
         conditions, logits = self.encode(lr_image)
         return self.sample(conditions, steps, generator), logits
 
 
 def build_student(
     hr_model,
-    initialize=INIT_FROM_LR_CHECKPOINT,
-    predictor_type=PREDICTOR_TYPE,
-    device=DEVICE,
+    initialize=None,
+    predictor_type=None,
+    device=None,
     architecture=None,
-    train_mode=TRAIN_MODE,
+    train_mode=None,
 ):
     """Build a trainable FTW-style student and HR feature predictor.
 
@@ -306,16 +281,21 @@ def build_student(
     Returns:
         Trainable dual-pathway student.
     """
+    cfg = get_config()
+    initialize = cfg.INIT_FROM_LR_CHECKPOINT if initialize is None else initialize
+    predictor_type = cfg.PREDICTOR_TYPE if predictor_type is None else predictor_type
+    device = cfg.DEVICE if device is None else device
+    train_mode = cfg.TRAIN_MODE if train_mode is None else train_mode
     return utils.build_student(
         hr_model, initialize, predictor_type, device, architecture, train_mode,
-        student_class=DualPathwayModel, lr_checkpoint=LR_CHECKPOINT, lr_backbone=LR_BACKBONE,
-        lr_in_channels=LR_IN_CHANNELS, num_classes=NUM_CLASSES,
-        lr_encoder_weights=LR_ENCODER_WEIGHTS,
+        student_class=DualPathwayModel, lr_checkpoint=cfg.LR_CHECKPOINT, lr_backbone=cfg.LR_BACKBONE,
+        lr_in_channels=cfg.LR_IN_CHANNELS, num_classes=cfg.NUM_CLASSES,
+        lr_encoder_weights=cfg.LR_ENCODER_WEIGHTS,
     )
 
 
 @torch.no_grad()
-def fit_hr_normalizer(hr_model, loader, device=DEVICE):
+def fit_hr_normalizer(hr_model, loader, device=None):
     """Fit fixed teacher statistics on unaugmented training images.
 
     Args:
@@ -326,6 +306,8 @@ def fit_hr_normalizer(hr_model, loader, device=DEVICE):
     Returns:
         FeatureNormalizer containing HR channel statistics.
     """
+    cfg = get_config()
+    device = cfg.DEVICE if device is None else device
     return utils.fit_hr_normalizer(hr_model, loader, device)
 
 
@@ -336,14 +318,18 @@ class LogCoshDiceLoss(smp.losses.DiceLoss):
     """PRUE weighted log-cosh Dice with SMP multiclass Dice semantics."""
 
     def aggregate_loss(self, loss):
-        return utils.weighted_log_cosh_dice(loss, SEG_CLASS_WEIGHTS)
+        cfg = get_config()
+        return utils.weighted_log_cosh_dice(loss, cfg.SEG_CLASS_WEIGHTS)
 
 
-SEG_LOSS = LogCoshDiceLoss(
-    mode="multiclass",
-    from_logits=True,
-    ignore_index=SEG_IGNORE_INDEX,
-)
+@lru_cache(maxsize=1)
+def _get_seg_loss():
+    """Construct the loss only after configuration is available."""
+    return LogCoshDiceLoss(
+        mode="multiclass",
+        from_logits=True,
+        ignore_index=get_config().SEG_IGNORE_INDEX,
+    )
 
 
 def segmentation_loss(logits, mask):
@@ -356,12 +342,13 @@ def segmentation_loss(logits, mask):
     Returns:
         Scalar loss, zero when all pixels are ignored.
     """
-    return SEG_LOSS(logits.float(), mask)
+    return _get_seg_loss()(logits.float(), mask)
 
 
 def flow_kappa(t):
     """Quadratic mixing schedule, following MOSS-FLOW (Table A8)."""
-    return t ** FLOW_KAPPA_POWER
+    cfg = get_config()
+    return t ** cfg.FLOW_KAPPA_POWER
 
 
 def flow_step_fraction(kappa, next_kappa):
@@ -371,7 +358,8 @@ def flow_step_fraction(kappa, next_kappa):
 
 def amp_enabled(device):
     """Enable CUDA BF16 autocast only when the hardware supports it."""
-    return utils.amp_enabled(device, use_amp=USE_AMP)
+    cfg = get_config()
+    return utils.amp_enabled(device, use_amp=cfg.USE_AMP)
 
 
 def check_finite(name, tensors):
@@ -385,10 +373,11 @@ def check_finite(name, tensors):
 
 def joint_loss_weights(epoch, train_mode):
     """Keep feature supervision fixed and linearly introduce task supervision."""
+    cfg = get_config()
     return utils.joint_loss_weights(
-        epoch, train_mode, feature_loss_weight=FEATURE_LOSS_WEIGHT,
-        lr_seg_loss_weight=LR_SEG_LOSS_WEIGHT, hr_seg_loss_weight=HR_SEG_LOSS_WEIGHT,
-        feature_warmup_epochs=FEATURE_WARMUP_EPOCHS, seg_rampup_epochs=SEG_RAMPUP_EPOCHS,
+        epoch, train_mode, feature_loss_weight=cfg.FEATURE_LOSS_WEIGHT,
+        lr_seg_loss_weight=cfg.LR_SEG_LOSS_WEIGHT, hr_seg_loss_weight=cfg.HR_SEG_LOSS_WEIGHT,
+        feature_warmup_epochs=cfg.FEATURE_WARMUP_EPOCHS, seg_rampup_epochs=cfg.SEG_RAMPUP_EPOCHS,
     )
 
 
@@ -398,6 +387,7 @@ def flow_matching_loss(student, conditions, targets, generator=None):
     Unlike MOSS's categorical CE, this uses MSE on normalized continuous
     teacher features, including padded pixels at each feature level.
     """
+    cfg = get_config()
     if len(conditions) != len(targets) or any(
         c.shape[-2:] != f.shape[-2:] for c, f in zip(conditions, targets)
     ):
@@ -411,15 +401,17 @@ def flow_matching_loss(student, conditions, targets, generator=None):
                          generator=generator) for f in targets]
     x_t = [torch.lerp(z, f.float(), k) for z, f in zip(noise, targets)]
     endpoint = student.endpoint(conditions, x_t, kappa)
-    if DEBUG_FINITE:
+    if cfg.DEBUG_FINITE:
         check_finite("flow training endpoint", endpoint)
     feat, levels = feature_loss(endpoint, targets)
     return feat, endpoint, levels
 
 
-def compute_losses(student, teacher, normalizer, batch, device=DEVICE,
+def compute_losses(student, teacher, normalizer, batch, device=None,
                    generator=None, *, weights):
     """Learn clean endpoints; report HR metrics on independent LR-only samples."""
+    cfg = get_config()
+    device = cfg.DEVICE if device is None else device
     lr = batch["s2_image"].to(device)
     mask = mask_labels(batch["mask"].to(device))
     with torch.no_grad():
@@ -427,7 +419,7 @@ def compute_losses(student, teacher, normalizer, batch, device=DEVICE,
             targets = teacher.encoder(batch["ps_image"].to(device).float())[1:]
             targets = normalizer.normalize(targets, "HR")
     conditions, lr_logits = student.encode(lr)
-    if DEBUG_FINITE:
+    if cfg.DEBUG_FINITE:
         check_finite("LR input", lr)
         check_finite("HR targets", targets)
         check_finite("LR conditions", conditions)
@@ -437,7 +429,7 @@ def compute_losses(student, teacher, normalizer, batch, device=DEVICE,
     feat, _, levels = flow_matching_loss(
         student, conditions, targets, generator)
 
-    steps = TRAIN_FLOW_STEPS if student.training else FLOW_STEPS
+    steps = cfg.TRAIN_FLOW_STEPS if student.training else cfg.FLOW_STEPS
     # During warm-up, sample only for monitoring. Once the scheduled HR loss
     # is positive, propagate task gradients through the generated features
     # and frozen HR decoder back to the flow predictor and shared LR encoder.
@@ -459,7 +451,7 @@ def compute_losses(student, teacher, normalizer, batch, device=DEVICE,
         finally:
             student.predictor.train(predictor_training)
 
-    if DEBUG_FINITE:
+    if cfg.DEBUG_FINITE:
         check_finite("generated HR features", predicted)
         check_finite("HR logits", hr_logits)
     losses = {"feature": feat, "hr_seg": hr_seg}
@@ -477,9 +469,9 @@ def run_epoch(
     loader,
     optimizer=None,
     scaler=None,
-    device=DEVICE,
+    device=None,
     epoch=None,
-    accumulation_steps=ACCUMULATION_STEPS,
+    accumulation_steps=None,
 ):
     """Run one training or validation epoch.
 
@@ -497,18 +489,21 @@ def run_epoch(
     Returns:
         Dictionary of average losses, per-level losses and branch metrics.
     """
+    cfg = get_config()
+    device = cfg.DEVICE if device is None else device
+    accumulation_steps = cfg.ACCUMULATION_STEPS if accumulation_steps is None else accumulation_steps
     return training.run_epoch(
         student, teacher, normalizer, loader, optimizer, scaler, device, epoch,
-        accumulation_steps, epochs=EPOCHS, feature_loss_weight=FEATURE_LOSS_WEIGHT,
-        lr_seg_loss_weight=LR_SEG_LOSS_WEIGHT, hr_seg_loss_weight=HR_SEG_LOSS_WEIGHT,
+        accumulation_steps, epochs=cfg.EPOCHS, feature_loss_weight=cfg.FEATURE_LOSS_WEIGHT,
+        lr_seg_loss_weight=cfg.LR_SEG_LOSS_WEIGHT, hr_seg_loss_weight=cfg.HR_SEG_LOSS_WEIGHT,
         amp_enabled=amp_enabled, joint_loss_weights=joint_loss_weights,
-        compute_losses=compute_losses, flow=True, seed=SEED,
+        compute_losses=compute_losses, flow=True, seed=cfg.SEED,
     )
 
 
 # Inference and visualization
 @torch.no_grad()
-def predict(student, teacher, normalizer, lr_image, target_size=None, alpha=0.5, steps=FLOW_STEPS, seed=SEED):
+def predict(student, teacher, normalizer, lr_image, target_size=None, alpha=0.5, steps=None, seed=None):
     """Predict both masks and their probability ensemble from LR imagery.
 
     Args:
@@ -522,6 +517,9 @@ def predict(student, teacher, normalizer, lr_image, target_size=None, alpha=0.5,
     Returns:
         Dictionary of CPU class predictions and denormalized HR features.
     """
+    cfg = get_config()
+    steps = cfg.FLOW_STEPS if steps is None else steps
+    seed = cfg.SEED if seed is None else seed
     return utils.predict(
         student, teacher, normalizer, lr_image, target_size, alpha,
         forward=lambda model, image, device: model(
@@ -531,11 +529,12 @@ def predict(student, teacher, normalizer, lr_image, target_size=None, alpha=0.5,
 
 
 def _validate_inference_checkpoint(checkpoint):
-    if checkpoint.get("flow_parameterization") != FLOW_PARAMETERIZATION:
+    cfg = get_config()
+    if checkpoint.get("flow_parameterization") != cfg.FLOW_PARAMETERIZATION:
         raise ValueError("Expected an endpoint-flow checkpoint; old velocity weights are incompatible")
 
 
-def load_trained(checkpoint_path=RESUME_CHECKPOINT, device=DEVICE):
+def load_trained(checkpoint_path=None, device=None):
     """Restore the trained student, frozen teacher and HR normalizer.
 
     Args:
@@ -545,8 +544,11 @@ def load_trained(checkpoint_path=RESUME_CHECKPOINT, device=DEVICE):
     Returns:
         Tuple of student, teacher and normalizer.
     """
+    cfg = get_config()
+    checkpoint_path = cfg.RESUME_CHECKPOINT if checkpoint_path is None else checkpoint_path
+    device = cfg.DEVICE if device is None else device
     return training.load_trained(
-        checkpoint_path, device, hr_checkpoint=HR_CHECKPOINT, build_student=build_student,
+        checkpoint_path, device, hr_checkpoint=cfg.HR_CHECKPOINT, build_student=build_student,
         validate_checkpoint=_validate_inference_checkpoint,
     )
 
@@ -563,14 +565,16 @@ def load_normalizer(teacher, train_loader, checkpoint=None):
     Returns:
         Fitted HR feature normalizer.
     """
+    cfg = get_config()
     return utils.load_normalizer(
-        teacher, train_loader, checkpoint, normalizer_path=NORMALIZER_PATH,
+        teacher, train_loader, checkpoint, normalizer_path=cfg.NORMALIZER_PATH,
         fit_hr_normalizer=fit_hr_normalizer,
     )
 
 
 def _validate_resume_checkpoint(checkpoint):
-    if checkpoint is not None and checkpoint.get("flow_parameterization") != FLOW_PARAMETERIZATION:
+    cfg = get_config()
+    if checkpoint is not None and checkpoint.get("flow_parameterization") != cfg.FLOW_PARAMETERIZATION:
         raise ValueError("Cannot automatically resume a velocity-flow checkpoint")
 
 
@@ -584,11 +588,12 @@ def setup_training(teacher, train_loader):
     Returns:
         Tuple of student, normalizer, optimizer, scheduler, scaler, start epoch, best score, and history.
     """
+    cfg = get_config()
     return training.setup_training(
-        teacher, train_loader, resume_checkpoint=RESUME_CHECKPOINT, train_mode=TRAIN_MODE,
-        initialize_from_lr=INIT_FROM_LR_CHECKPOINT, predictor_type=PREDICTOR_TYPE,
-        learning_rate=LEARNING_RATE, weight_decay=WEIGHT_DECAY, epochs=EPOCHS,
-        output_dir=OUTPUT_DIR, build_student=build_student, load_normalizer=load_normalizer,
+        teacher, train_loader, resume_checkpoint=cfg.RESUME_CHECKPOINT, train_mode=cfg.TRAIN_MODE,
+        initialize_from_lr=cfg.INIT_FROM_LR_CHECKPOINT, predictor_type=cfg.PREDICTOR_TYPE,
+        learning_rate=cfg.LEARNING_RATE, weight_decay=cfg.WEIGHT_DECAY, epochs=cfg.EPOCHS,
+        output_dir=cfg.OUTPUT_DIR, build_student=build_student, load_normalizer=load_normalizer,
         validate_before_build=_validate_resume_checkpoint,
     )
 
@@ -617,21 +622,22 @@ def save_checkpoint(
         history: Dictionary of epoch metrics.
         improved: Whether this epoch achieved a new best score.
     """
+    cfg = get_config()
     return training.save_checkpoint(
         student, normalizer, optimizer, scheduler, scaler, epoch, best_score,
-        history, improved, output_dir=OUTPUT_DIR, resume_checkpoint=RESUME_CHECKPOINT,
+        history, improved, output_dir=cfg.OUTPUT_DIR, resume_checkpoint=cfg.RESUME_CHECKPOINT,
         predictor_metadata={
-            "flow_steps": FLOW_STEPS,
-            "train_flow_steps": TRAIN_FLOW_STEPS,
-            "flow_parameterization": FLOW_PARAMETERIZATION,
-            "flow_kappa_power": FLOW_KAPPA_POWER,
-            "feature_warmup_epochs": FEATURE_WARMUP_EPOCHS,
-            "seg_rampup_epochs": SEG_RAMPUP_EPOCHS,
-            "feature_loss_scale": FEATURE_LOSS_WEIGHT,
-            "feature_loss_weight": FEATURE_LOSS_WEIGHT,
+            "flow_steps": cfg.FLOW_STEPS,
+            "train_flow_steps": cfg.TRAIN_FLOW_STEPS,
+            "flow_parameterization": cfg.FLOW_PARAMETERIZATION,
+            "flow_kappa_power": cfg.FLOW_KAPPA_POWER,
+            "feature_warmup_epochs": cfg.FEATURE_WARMUP_EPOCHS,
+            "seg_rampup_epochs": cfg.SEG_RAMPUP_EPOCHS,
+            "feature_loss_scale": cfg.FEATURE_LOSS_WEIGHT,
+            "feature_loss_weight": cfg.FEATURE_LOSS_WEIGHT,
             "feature_mse_masked": False,
-            "lr_seg_loss_weight": LR_SEG_LOSS_WEIGHT,
-            "hr_seg_loss_weight": HR_SEG_LOSS_WEIGHT,
+            "lr_seg_loss_weight": cfg.LR_SEG_LOSS_WEIGHT,
+            "hr_seg_loss_weight": cfg.HR_SEG_LOSS_WEIGHT,
         },
         history_metadata={},
     )
@@ -639,9 +645,10 @@ def save_checkpoint(
 
 def print_epoch(epoch, train, val):
     """Print aligned loss and metric tables for all three branches."""
+    cfg = get_config()
     return training.print_epoch(
-        epoch, train, val, epochs=EPOCHS, ignore_index=SEG_IGNORE_INDEX, flow=True,
-        train_flow_steps=TRAIN_FLOW_STEPS, flow_steps=FLOW_STEPS,
+        epoch, train, val, epochs=cfg.EPOCHS, ignore_index=cfg.SEG_IGNORE_INDEX, flow=True,
+        train_flow_steps=cfg.TRAIN_FLOW_STEPS, flow_steps=cfg.FLOW_STEPS,
     )
 
 
@@ -665,9 +672,9 @@ def visualize_comparison(
     mode="latest",
     checkpoint_path=None,
     lr_checkpoint="logs/best_checkpoints/prue_efnetb7_ccby_checkpoint.ckpt",
-    config_path=CONFIG_PATH,
-    root=DATA_ROOT,
-    device=DEVICE,
+    config_path=None,
+    root=None,
+    device=None,
     alpha=0.5,
     rgb_bands=(0, 1, 2),
     mask_ignored=True,
@@ -676,19 +683,25 @@ def visualize_comparison(
     reload=False,
 ):
     """Compare model predictions and errors for an entire validation batch."""
+    cfg = get_config()
+    config_path = cfg.CONFIG_PATH if config_path is None else config_path
+    root = cfg.DATA_ROOT if root is None else root
+    device = cfg.DEVICE if device is None else device
     return visualization.visualize_comparison(
         batch_number, mode, checkpoint_path, lr_checkpoint, config_path, root, device, alpha,
-        rgb_bands, mask_ignored, remove_padding, output_size, reload, output_dir=OUTPUT_DIR,
-        ignore_index=SEG_IGNORE_INDEX, comparison_resources=_comparison_resources,
+        rgb_bands, mask_ignored, remove_padding, output_size, reload, output_dir=cfg.OUTPUT_DIR,
+        ignore_index=cfg.SEG_IGNORE_INDEX, comparison_resources=_comparison_resources,
         predict=predict,
     )
 
 
 def plot_history(
-    output_dir=OUTPUT_DIR,
+    output_dir=None,
     checkpoint_name="best.pt",
 ):
     """Plot training history up to the best saved checkpoint."""
+    cfg = get_config()
+    output_dir = cfg.OUTPUT_DIR if output_dir is None else output_dir
     return visualization.plot_history(
         output_dir, checkpoint_name, feature_label='HR endpoint MSE', flow=True,
     )
@@ -696,72 +709,84 @@ def plot_history(
 
 def init_wandb(student, train_loader, optimizer):
     """Initialize optional epoch-level W&B tracking and resume by run ID."""
-    if not USE_WANDB or WANDB_MODE == "disabled":
+    cfg = get_config()
+    if not cfg.USE_WANDB or cfg.WANDB_MODE == "disabled":
         return None
     import wandb
 
     run_id, entity = training.wandb_resume_metadata(
-        student, project=WANDB_PROJECT, configured_entity=WANDB_ENTITY
+        student, project=cfg.WANDB_PROJECT, configured_entity=cfg.WANDB_ENTITY
     )
 
     config = {
         "train_mode": student.train_mode,
         "predictor_type": student.predictor_type,
         "architecture": student.architecture,
-        "teacher_checkpoint": HR_CHECKPOINT,
-        "lr_checkpoint": LR_CHECKPOINT,
-        "encoder_weights": LR_ENCODER_WEIGHTS,
-        "dataset_config": CONFIG_PATH,
+        "teacher_checkpoint": cfg.HR_CHECKPOINT,
+        "lr_checkpoint": cfg.LR_CHECKPOINT,
+        "encoder_weights": cfg.LR_ENCODER_WEIGHTS,
+        "dataset_config": cfg.CONFIG_PATH,
         "batch_size": train_loader.batch_size,
-        "accumulation_steps": ACCUMULATION_STEPS,
-        "effective_batch_size": train_loader.batch_size * ACCUMULATION_STEPS,
-        "epochs": EPOCHS,
-        "learning_rate": optimizer.param_groups[0].get("initial_lr", LEARNING_RATE),
+        "accumulation_steps": cfg.ACCUMULATION_STEPS,
+        "effective_batch_size": train_loader.batch_size * cfg.ACCUMULATION_STEPS,
+        "epochs": cfg.EPOCHS,
+        "learning_rate": optimizer.param_groups[0].get("initial_lr", cfg.LEARNING_RATE),
         "weight_decay": optimizer.param_groups[0]["weight_decay"],
         "scheduler": "CosineAnnealingLR",
         "optimizer": "AdamW",
-        "feature_loss_scale": FEATURE_LOSS_WEIGHT,
-        "feature_loss_weight": FEATURE_LOSS_WEIGHT,
+        "feature_loss_scale": cfg.FEATURE_LOSS_WEIGHT,
+        "feature_loss_weight": cfg.FEATURE_LOSS_WEIGHT,
         "feature_mse_masked": False,
-        "lr_seg_loss_weight": LR_SEG_LOSS_WEIGHT,
-        "hr_seg_loss_weight": HR_SEG_LOSS_WEIGHT,
-        "feature_warmup_epochs": FEATURE_WARMUP_EPOCHS,
-        "seg_rampup_epochs": SEG_RAMPUP_EPOCHS,
-        "seg_class_weights": list(SEG_CLASS_WEIGHTS),
-        "ignore_index": SEG_IGNORE_INDEX,
-        "seed": SEED,
-        "mixed_precision": "bf16" if amp_enabled(DEVICE) else "fp32",
-        "hidden_channels": HIDDEN_CHANNELS,
-        "num_res_blocks": NUM_RES_BLOCKS,
+        "lr_seg_loss_weight": cfg.LR_SEG_LOSS_WEIGHT,
+        "hr_seg_loss_weight": cfg.HR_SEG_LOSS_WEIGHT,
+        "feature_warmup_epochs": cfg.FEATURE_WARMUP_EPOCHS,
+        "seg_rampup_epochs": cfg.SEG_RAMPUP_EPOCHS,
+        "seg_class_weights": list(cfg.SEG_CLASS_WEIGHTS),
+        "ignore_index": cfg.SEG_IGNORE_INDEX,
+        "seed": cfg.SEED,
+        "mixed_precision": "bf16" if amp_enabled(cfg.DEVICE) else "fp32",
+        "hidden_channels": cfg.HIDDEN_CHANNELS,
+        "num_res_blocks": cfg.NUM_RES_BLOCKS,
         "best_monitor": "val/total",
         "best_mode": "min",
         "object_metrics_every_val_epoch": True,
     }
     config.update(
         feature_objective="conditional_continuous_endpoint_mse",
-        flow_parameterization=FLOW_PARAMETERIZATION,
-        flow_kappa_power=FLOW_KAPPA_POWER,
-        flow_steps=FLOW_STEPS,
-        flow_time_dim=FLOW_TIME_DIM,
-        train_flow_steps=TRAIN_FLOW_STEPS,
-        train_metric_flow_steps=TRAIN_FLOW_STEPS,
+        flow_parameterization=cfg.FLOW_PARAMETERIZATION,
+        flow_kappa_power=cfg.FLOW_KAPPA_POWER,
+        flow_steps=cfg.FLOW_STEPS,
+        flow_time_dim=cfg.FLOW_TIME_DIM,
+        train_flow_steps=cfg.TRAIN_FLOW_STEPS,
+        train_metric_flow_steps=cfg.TRAIN_FLOW_STEPS,
     )
 
     return training.start_wandb_run(
         student, wandb, config, run_id, entity,
-        project=WANDB_PROJECT, run_name=WANDB_RUN_NAME, mode=WANDB_MODE,
+        project=cfg.WANDB_PROJECT, run_name=cfg.WANDB_RUN_NAME, mode=cfg.WANDB_MODE,
     )
 
 
-def main():
-    """Train the dual-pathway model and save validation checkpoints."""
+def main(cfg=None):
+    """Train using the supplied config; default lazily for notebook calls."""
+    cfg = get_config() if cfg is None else cfg
+    configure(cfg)
     return training.main(
         load_data=load_data, load_model=load_model, setup_training=setup_training,
         init_wandb=init_wandb, run_epoch=run_epoch, print_epoch=print_epoch,
         save_checkpoint=save_checkpoint, log_wandb_epoch=log_wandb_epoch,
-        accumulation_steps=ACCUMULATION_STEPS, epochs=EPOCHS, hr_checkpoint=HR_CHECKPOINT,
+        accumulation_steps=cfg.ACCUMULATION_STEPS, epochs=cfg.EPOCHS, hr_checkpoint=cfg.HR_CHECKPOINT,
     )
 
 
 if __name__ == "__main__":
-    main()
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Train the flow dual-pathway model.")
+    parser.add_argument(
+        "--config", type=str, default=None,
+        help="Experiment YAML (default: configs/dual_pathway_flow.yaml)",
+    )
+    args = parser.parse_args()
+    cfg = load_experiment_config(__file__, config_path=args.config, flow=True)
+    main(cfg)

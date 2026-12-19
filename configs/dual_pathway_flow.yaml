@@ -1,0 +1,59 @@
+# Existing FTW datamodule configuration (not this experiment config).
+CONFIG_PATH: configs/ftw_fusion_efnet3_512_prueplus.yaml
+DATA_ROOT: data
+
+# Pretrained models
+HR_CHECKPOINT: logs/best_checkpoints/ftp-b3.ckpt
+LR_CHECKPOINT: null
+
+# Experiment
+TRAIN_MODE: dual  # dual or hr_only
+VERSION: v1
+PREDICTOR_TYPE: flow_unet
+FLOW_PARAMETERIZATION: continuous_endpoint_v1
+TRAIN_FLOW_STEPS: 1  # HR task supervision during training.
+FLOW_STEPS: 3  # Validation and inference.
+FLOW_KAPPA_POWER: 2.0
+FLOW_TIME_DIM: 128
+
+# null preserves the original automatic naming and resumption behavior.
+OUTPUT_DIR: null  # outputs/<TRAIN_MODE>_pathway_<PREDICTOR_TYPE>_<VERSION>
+RESUME_CHECKPOINT: null  # <OUTPUT_DIR>/latest.pt
+NORMALIZER_PATH: null  # <OUTPUT_DIR>/feature_normalizer.pt
+SEED: 7
+
+# Predictor
+HIDDEN_CHANNELS: 32
+NUM_RES_BLOCKS: 2
+
+# Training
+EPOCHS: 100
+BATCH_SIZE: 4
+ACCUMULATION_STEPS: 8  # Effective batch size = 32
+LEARNING_RATE: 0.001
+WEIGHT_DECAY: 0.01
+USE_AMP: true  # BF16 when supported, otherwise FP32
+
+# Losses and schedule (zero warm-up/ramp-up means full task loss from epoch 1)
+FEATURE_LOSS_WEIGHT: 0.05
+LR_SEG_LOSS_WEIGHT: 1.0
+HR_SEG_LOSS_WEIGHT: 1.0
+FEATURE_WARMUP_EPOCHS: 0
+SEG_RAMPUP_EPOCHS: 0
+DEBUG_FINITE: false  # Extra intermediate checks.
+
+# LR student
+INIT_FROM_LR_CHECKPOINT: null  # Automatically true if LR_CHECKPOINT is set.
+LR_BACKBONE: efficientnet-b7
+LR_IN_CHANNELS: 8
+NUM_CLASSES: 3
+LR_ENCODER_WEIGHTS: imagenet
+SEG_IGNORE_INDEX: 3
+SEG_CLASS_WEIGHTS: [0.05, 0.20, 0.75]
+
+# Weights & Biases (environment variables still override the YAML settings).
+USE_WANDB: true
+WANDB_PROJECT: ftw-planet-dual-pathways
+WANDB_ENTITY: null
+WANDB_MODE: online
+WANDB_RUN_NAME: null  # Defaults to OUTPUT_DIR.name.
