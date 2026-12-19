@@ -36,7 +36,7 @@ LR_CHECKPOINT = None
 
 # Keep experiment outputs together for automatic resumption.
 TRAIN_MODE = "dual"  # "dual" or "hr_only"
-VERSION = "v2"  # Fresh run for the unmasked MSE comparison.
+VERSION = "v1"  # Fresh run for the unmasked MSE comparison.
 PREDICTOR_TYPE = "flow_unet"
 FLOW_PARAMETERIZATION = "continuous_endpoint_v1"
 TRAIN_FLOW_STEPS = 1  # HR task supervision after the feature-only warm-up.
@@ -190,108 +190,372 @@ def load_data(config_path=CONFIG_PATH, root=DATA_ROOT):
     return train_loader, val_loader
 
 
+import torch
+import torch.nn.functional as F
+
+from torchvision.transforms import functional as TF
+from torchvision.transforms import InterpolationMode
+from torchvision.transforms import RandomResizedCrop
+
+
+@torch.no_grad()
 def augment_batch(
     batch,
     p_flip=0.5,
+    p_rotation=0.5,
+    rotation_degrees=90.0,
+    p_sharpness=0.5,
+    sharpness_range=(0.0, 1.0),
     p_shuffle=0.5,
-    p_brightness=0.5,
+    preprocess_aug=False,
+    divisor_range=(0.5, 1.5),
+    resize_aug=False,
+    crop_scale=(0.3, 0.9),
+    crop_ratio=(0.75, 1.33),
     p_resize=0.5,
-    brightness_range=(0.5, 1.5),
-    scale_range=(0.5, 1.5),
+    per_band_gamma_aug=False,
+    per_band_gamma_range=(0.8, 1.2),
+    per_band_gamma_p=0.3,
+    per_band_affine_aug=False,
+    per_band_affine_a_range=(0.9, 1.1),
+    per_band_affine_b_range=(-0.02, 0.02),
+    per_band_affine_p=0.3,
+    gaussian_blur_aug=False,
+    gaussian_blur_sigma=(0.5, 1.5),
+    gaussian_blur_p=0.3,
+    gaussian_noise_aug=False,
+    gaussian_noise_std=0.015,
+    gaussian_noise_p=0.3,
+    single_window_dropout_p=0.0,
+    small_angle_rotation_aug=False,
+    small_angle_rotation_degrees=30.0,
+    small_angle_rotation_p=0.5,
+    shear_aug=False,
+    shear_degrees=5.0,
+    shear_p=0.3,
+    boundary_jitter_aug=False,
+    boundary_jitter_max_px=2,
+    boundary_jitter_p=0.5,
     ignore_index=3,
 ):
-    """PRUE-inspired augmentation for paired HR/LR imagery."""
+    """Apply FTP-inspired augmentations to paired HR/LR imagery.
 
-    keys = [k for k in ("ps_image", "s2_image", "mask") if batch.get(k) is not None]
+    Spatial and temporal transformations are synchronized across
+    PlanetScope, Sentinel-2, and the segmentation mask where applicable.
+    Radiometric transformations are sampled independently per sensor.
+
+    Images must already be scaled to their expected model input ranges.
+
+    Args:
+        batch: Dictionary containing ps_image, s2_image, and mask.
+        ignore_index: Label assigned to invalid or padded mask pixels.
+
+    Returns:
+        Augmented batch with unchanged tensor shapes and metadata.
+    """
+
+    image_keys = [
+        k for k in ("ps_image", "s2_image")
+        if batch.get(k) is not None
+    ]
+
+    keys = image_keys + (
+        ["mask"] if batch.get("mask") is not None else []
+    )
 
     result = dict(batch)
     augmented = {k: [] for k in keys}
-    batch_size = batch["s2_image"].shape[0]
+    batch_size = batch[image_keys[0]].shape[0]
 
-    for i in range(batch_size):
-        sample = {k: batch[k][i] for k in keys}
+    def uniform(bounds):
+        return torch.empty(()).uniform_(*bounds).item()
 
-        # Geometric transformations
-        hflip = torch.rand(()).item() < p_flip
-        vflip = torch.rand(()).item() < p_flip
-        rotation = torch.randint(0, 4, ()).item()
+    def chance(p):
+        return torch.rand(()).item() < p
+
+    def spatial_transform(sample, transform):
+        """Apply shared geometry with modality-specific interpolation."""
 
         for key, x in sample.items():
-            if hflip:
-                x = TF.hflip(x)
-            if vflip:
-                x = TF.vflip(x)
-            x = torch.rot90(x, rotation, dims=(-2, -1))
+            shape = x.shape
+            dtype = x.dtype
+            h, w = shape[-2:]
 
-            sample[key] = x
+            is_mask = key == "mask"
 
-        # Temporal channel shuffling
-        # Swap the two four-band acquisitions together
-        # across both modalities.
+            interpolation = (
+                InterpolationMode.NEAREST
+                if is_mask
+                else InterpolationMode.BILINEAR
+            )
 
-        if torch.rand(()).item() < p_shuffle:
-            for key in ("ps_image", "s2_image"):
-                if key not in sample:
-                    continue
+            fill = ignore_index if is_mask else 0
 
+            x = x.reshape(-1, h, w).float()
+            x = transform(x, interpolation, fill)
+
+            sample[key] = x.reshape(shape).to(dtype)
+
+    for i in range(batch_size):
+
+        sample = {k: batch[k][i] for k in keys}
+
+        # Random divisor normalization
+        if preprocess_aug:
+            for key in image_keys:
+                divisor = uniform(divisor_range)
+                sample[key] = sample[key] / divisor
+
+        # Random continuous rotation
+        if chance(p_rotation):
+            angle = uniform(
+                (-rotation_degrees, rotation_degrees)
+            )
+
+            spatial_transform(
+                sample,
+                lambda x, interp, fill: TF.rotate(
+                    x,
+                    angle=angle,
+                    interpolation=interp,
+                    fill=fill,
+                ),
+            )
+
+        # Horizontal and vertical flips
+        if chance(p_flip):
+            for key in keys:
+                sample[key] = TF.hflip(sample[key])
+
+        if chance(p_flip):
+            for key in keys:
+                sample[key] = TF.vflip(sample[key])
+
+        # Random sharpness
+        # Apply independently to each sensor.
+        # Treat each spectral channel as a single-channel image.
+        for key in image_keys:
+            if chance(p_sharpness):
                 x = sample[key]
-                if x.shape[0] == 8:
-                    sample[key] = torch.cat([x[4:], x[:4]], dim=0)
+                factor = uniform(sharpness_range)
 
-        # Brightness augmentation
-        if torch.rand(()).item() < p_brightness:
-            factor = torch.empty(1).uniform_(*brightness_range).item()
-            sample["s2_image"] = sample["s2_image"] * factor
+                sample[key] = TF.adjust_sharpness(
+                    x.unsqueeze(1),
+                    sharpness_factor=factor,
+                ).squeeze(1)
 
-        if torch.rand(()).item() < p_brightness:
-            factor = torch.empty(1).uniform_(*brightness_range).item()
-            sample["ps_image"] = sample["ps_image"] * factor
+        # Additional small-angle rotation
+        if small_angle_rotation_aug and chance(
+            small_angle_rotation_p
+        ):
+            angle = uniform(
+                (
+                    -small_angle_rotation_degrees,
+                    small_angle_rotation_degrees,
+                )
+            )
 
-        if torch.rand(()).item() < p_resize:
-            scale = torch.empty(1).uniform_(*scale_range).item()
+            spatial_transform(
+                sample,
+                lambda x, interp, fill: TF.affine(
+                    x,
+                    angle=angle,
+                    translate=[0, 0],
+                    scale=1.0,
+                    shear=[0.0, 0.0],
+                    interpolation=interp,
+                    fill=fill,
+                ),
+            )
 
-            for key, x in sample.items():
-                h, w = x.shape[-2:]
-                original_shape = x.shape
-                original_dtype = x.dtype
+        # Random shear
+        if shear_aug and chance(shear_p):
+            shear = uniform((-shear_degrees, shear_degrees))
 
-                is_mask = key == "mask"
-                interpolation = (
-                    InterpolationMode.NEAREST if is_mask else InterpolationMode.BILINEAR
+            spatial_transform(
+                sample,
+                lambda x, interp, fill: TF.affine(
+                    x,
+                    angle=0.0,
+                    translate=[0, 0],
+                    scale=1.0,
+                    shear=[shear, 0.0],
+                    interpolation=interp,
+                    fill=fill,
+                ),
+            )
+
+        # Sensor-specific radiometric transformations
+        for key in image_keys:
+
+            x = sample[key]
+            dtype = x.dtype
+            x = x.float()
+            c = x.shape[0]
+
+            # Per-band gamma
+            if per_band_gamma_aug and chance(per_band_gamma_p):
+
+                gamma = torch.empty(
+                    c, 1, 1, device=x.device
+                ).uniform_(*per_band_gamma_range)
+
+                x = x.clamp(min=1e-6).pow(gamma)
+
+            # Per-band affine
+            if per_band_affine_aug and chance(per_band_affine_p):
+
+                a = torch.empty(
+                    c, 1, 1, device=x.device
+                ).uniform_(*per_band_affine_a_range)
+
+                b = torch.empty(
+                    c, 1, 1, device=x.device
+                ).uniform_(*per_band_affine_b_range)
+
+                x = a * x + b
+
+            # Gaussian blur
+            if gaussian_blur_aug and chance(gaussian_blur_p):
+
+                sigma = uniform(gaussian_blur_sigma)
+
+                x = TF.gaussian_blur(
+                    x,
+                    kernel_size=[3, 3],
+                    sigma=[sigma, sigma],
                 )
 
-                fill = ignore_index if is_mask else 0
-                x = x.reshape(-1, h, w).float()
-                new_h = max(1, round(h * scale))
-                new_w = max(1, round(w * scale))
+            # Gaussian noise
+            if gaussian_noise_aug and chance(gaussian_noise_p):
 
-                x = TF.resize(
+                x = x + torch.randn_like(x) * gaussian_noise_std
+
+            sample[key] = x.to(dtype)
+
+        # Random resized crop
+        # Sample one crop and transfer its relative coordinates
+        # to each modality.
+        if resize_aug and chance(p_resize):
+
+            ref = sample.get("mask")
+
+            if ref is None:
+                ref = sample[image_keys[0]]
+
+            ref_h, ref_w = ref.shape[-2:]
+
+            top, left, crop_h, crop_w = (
+                RandomResizedCrop.get_params(
+                    ref,
+                    scale=crop_scale,
+                    ratio=crop_ratio,
+                )
+            )
+
+            y0 = top / ref_h
+            x0 = left / ref_w
+            y1 = (top + crop_h) / ref_h
+            x1 = (left + crop_w) / ref_w
+
+            for key, x in sample.items():
+
+                shape = x.shape
+                dtype = x.dtype
+                h, w = shape[-2:]
+
+                t = min(h - 1, round(y0 * h))
+                l = min(w - 1, round(x0 * w))
+
+                b = min(h, max(t + 1, round(y1 * h)))
+                r = min(w, max(l + 1, round(x1 * w)))
+
+                is_mask = key == "mask"
+
+                interpolation = (
+                    InterpolationMode.NEAREST
+                    if is_mask
+                    else InterpolationMode.BILINEAR
+                )
+
+                x = x.reshape(-1, h, w).float()
+
+                x = TF.resized_crop(
                     x,
-                    [new_h, new_w],
+                    top=t,
+                    left=l,
+                    height=b - t,
+                    width=r - l,
+                    size=[h, w],
                     interpolation=interpolation,
                     antialias=not is_mask,
                 )
 
-                # Pad when zooming out.
-                pad_h = max(0, h - new_h)
-                pad_w = max(0, w - new_w)
+                sample[key] = x.reshape(shape).to(dtype)
 
-                if pad_h or pad_w:
-                    x = TF.pad(
-                        x,
-                        [
-                            pad_w // 2,
-                            pad_h // 2,
-                            pad_w - pad_w // 2,
-                            pad_h - pad_h // 2,
-                        ],
-                        fill=fill,
+        # Synchronized temporal window swapping
+        if chance(p_shuffle):
+
+            for key in image_keys:
+
+                x = sample[key]
+
+                if x.shape[0] == 8:
+                    sample[key] = torch.cat(
+                        [x[4:], x[:4]], dim=0
                     )
 
-                # Crop when zooming in.
-                x = TF.center_crop(x, [h, w])
+        # Synchronized single-window dropout
+        if chance(single_window_dropout_p):
 
-                sample[key] = x.reshape(original_shape).to(original_dtype)
+            start = 0 if chance(0.5) else 4
+
+            for key in image_keys:
+
+                x = sample[key].clone()
+
+                if x.shape[0] == 8:
+                    x[start:start + 4] = 0
+
+                sample[key] = x
+
+        # Boundary jitter
+        if (
+            "mask" in sample
+            and boundary_jitter_aug
+            and chance(boundary_jitter_p)
+        ):
+
+            mask = sample["mask"]
+            h, w = mask.shape[-2:]
+
+            iters = torch.randint(
+                0, boundary_jitter_max_px + 1, ()
+            ).item()
+
+            if iters > 0:
+
+                boundary = (mask == 2).float()
+                boundary = boundary.reshape(1, -1, h, w)
+
+                for _ in range(iters):
+                    boundary = F.max_pool2d(
+                        boundary,
+                        kernel_size=3,
+                        stride=1,
+                        padding=1,
+                    )
+
+                boundary = boundary.reshape(mask.shape)
+
+                mask = mask.clone()
+
+                mask[
+                    (boundary > 0.5)
+                    & (mask != ignore_index)
+                ] = 2
+
+                sample["mask"] = mask
 
         for key in keys:
             augmented[key].append(sample[key])
